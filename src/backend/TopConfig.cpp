@@ -47,29 +47,34 @@ int TopConfig::getI(const QString& key) {
 }
 
 void TopConfig::setB(const QString& key, bool v) {
-	TopConfig* c = instance();
-	QWriteLocker lock(&c->m_lock);
-	c->m_cache.insert(key, QVariant::fromValue(v));
+	instance()->setStaticValue(key, QVariant::fromValue(v));
 }
 
 void TopConfig::setS(const QString& key, const QString& v) {
-	TopConfig* c = instance();
-	QWriteLocker lock(&c->m_lock);
-	c->m_cache.insert(key, QVariant::fromValue(v));
+	instance()->setStaticValue(key, QVariant::fromValue(v));
 }
 
 void TopConfig::setI(const QString& key, int v) {
-	TopConfig* c = instance();
-	QWriteLocker lock(&c->m_lock);
-	c->m_cache.insert(key, QVariant::fromValue(v));
+	instance()->setStaticValue(key, QVariant::fromValue(v));
+}
+
+void TopConfig::setStaticValue(const QString& key, const QVariant& value) {
+	if (key == QStringLiteral("poll_interval_ms")) {
+		set_pollIntervalMs(normalizedPollInterval(value));
+		return;
+	}
+	QWriteLocker lock(&m_lock);
+	m_cache.insert(key, value);
 }
 
 #define X(type, Name, key, def) \
 	void TopConfig::set_##Name(const type& v) { \
+		const QVariant value = QStringLiteral(key) == QStringLiteral("poll_interval_ms") \
+			? QVariant(normalizedPollInterval(QVariant::fromValue(v))) : QVariant::fromValue(v); \
 		{ \
 			QWriteLocker lock(&m_lock); \
-			if (m_cache.value(QStringLiteral(key)).value<type>() == v) return; \
-			m_cache.insert(QStringLiteral(key), QVariant::fromValue<type>(v)); \
+			if (m_cache.value(QStringLiteral(key)).value<type>() == value.value<type>()) return; \
+			m_cache.insert(QStringLiteral(key), value); \
 		} \
 		emit Name##Changed(); \
 	}

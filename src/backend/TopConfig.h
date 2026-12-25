@@ -16,6 +16,7 @@
 #include <QString>
 #include <QVariantHash>
 #include <QReadWriteLock>
+#include "ConfigValues.h"
 #include <QtQmlIntegration/qqmlintegration.h>
 QT_BEGIN_NAMESPACE
 class QQmlEngine;
@@ -123,6 +124,7 @@ signals:
 
 private:
 	explicit TopConfig(QObject* parent = nullptr);
+	void setStaticValue(const QString& key, const QVariant& value);
 
 	QVariantHash m_cache;
 	mutable QReadWriteLock m_lock;

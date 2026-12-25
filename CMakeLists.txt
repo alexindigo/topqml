@@ -35,6 +35,7 @@ set(TOPQML_SOURCES
     src/backend/snapshots.h
     src/backend/TopConfig.h
     src/backend/TopConfig.cpp
+    src/backend/ConfigValues.h
     src/backend/TopEngine.h
     src/backend/TopEngine.cpp
     src/backend/CollectorWorker.h
@@ -116,6 +117,7 @@ install(FILES
 
 include(CTest)
 if(BUILD_TESTING)
+    add_subdirectory(tests)
     find_program(QML_RUNNER NAMES qml6 qml HINTS /usr/lib/qt6/bin)
     if(QML_RUNNER)
         add_test(NAME smoke COMMAND ${QML_RUNNER} ${CMAKE_CURRENT_SOURCE_DIR}/test/smoke.qml)
