@@ -28,6 +28,7 @@ set(TOPQML_SOURCES
     src/collect/proc.cpp
     src/collect/disk_net.h
     src/collect/disk_net.cpp
+    src/collect/DiskRates.h
     src/collect/SampleHistory.h
     src/collect/gpu_sensors.h
     src/collect/gpu_sensors.cpp

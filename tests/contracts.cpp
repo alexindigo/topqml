@@ -1,4 +1,6 @@
 #include <QtTest>
+#include <QFile>
+#include <QTemporaryDir>
 #include <limits>
 #include "TopConfig.h"
 #include "ConfigValues.h"
@@ -6,6 +8,23 @@
 #include "Monitors.h"
 #include "DiskNetMonitors.h"
 #include "ProcessModel.h"
+#include "collect/DiskRates.h"
+#include "collect/disk_net.h"
+
+static bool writeFixture(const QString& path, const QByteArray& contents) {
+	QFile file(path);
+	return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(contents) == contents.size();
+}
+
+static QByteArray blockCounters(quint64 read, quint64 write, quint64 ticks = 0) {
+	return "0 0 " + QByteArray::number(read) + " 0 0 0 " + QByteArray::number(write)
+		+ " 0 0 " + QByteArray::number(ticks) + " 0\n";
+}
+
+static QByteArray zfsCounters(quint64 read, quint64 write) {
+	return "header\nname type data\ndataset_name 7 fixture\nnwrites 4 0\nnwritten 4 "
+		+ QByteArray::number(write) + "\nnreads 4 0\nnread 4 " + QByteArray::number(read) + "\n";
+}
 
 class CollectorContracts : public QObject {
 	Q_OBJECT
@@ -142,6 +161,95 @@ private slots:
 		QCOMPARE(ifaceChanged.size(), 0);
 		QCOMPARE(batteryChanged.size(), 0);
 		QCOMPARE(changed.size(), 5);
+	}
+	void diskRates() {
+		for (const double elapsed : {1.0, 2.0, 7.5}) {
+			Disk::CounterSample sample;
+			QCOMPARE(Disk::counterRate(sample, 100, 10, 1), 0LL);
+			QCOMPARE(Disk::counterRate(sample, 100 + uint64_t(1024 * elapsed), 10 + elapsed, 1), 1024LL);
+		}
+		Disk::CounterSample sectors, bytes;
+		Disk::counterRate(sectors, 10, 1, 512); Disk::counterRate(bytes, 5120, 1, 1);
+		QCOMPARE(Disk::counterRate(sectors, 14, 3, 512), 1024LL);
+		QCOMPARE(Disk::counterRate(bytes, 7168, 3, 1), 1024LL);
+		QCOMPARE(Disk::counterRate(bytes, 20, 4, 1), 0LL);
+		QCOMPARE(Disk::counterRate(bytes, 30, 4, 1), 0LL);
+		QCOMPARE(Disk::counterRate(bytes, 40, 3, 1), 0LL);
+		bytes = {};
+		QCOMPARE(Disk::counterRate(bytes, 9000, 20, 1), 0LL);
+		QCOMPARE(Disk::counterRate(bytes, 10000, 22, 1), 500LL);
+		Disk::CounterSample large;
+		Disk::counterRate(large, 0, 1, 512);
+		QCOMPARE(Disk::counterRate(large, std::numeric_limits<uint64_t>::max(), 2, 512), std::numeric_limits<long long>::max());
+	}
+	void diskCollectorPaths() {
+		QTemporaryDir directory;
+		QVERIFY(directory.isValid());
+		const QString path = directory.filePath("stat");
+		Disk::disk_info block;
+		block.stat = path.toStdString();
+		QVERIFY(writeFixture(path, blockCounters(10, 20)));
+		QVERIFY(Disk::collectDiskIo(block, false, 1));
+		QCOMPARE(block.io_read.back(), 0LL);
+		QVERIFY(writeFixture(path, blockCounters(14, 28, 200)));
+		QVERIFY(Disk::collectDiskIo(block, false, 3));
+		QCOMPARE(block.io_read.back(), 1024LL);
+		QCOMPARE(block.io_write.back(), 2048LL);
+		QCOMPARE(block.io_activity.back(), 10LL);
+		QVERIFY(writeFixture(path, "truncated\n"));
+		QVERIFY(!Disk::collectDiskIo(block, false, 4));
+		QCOMPARE(block.io_read.back(), 0LL);
+		QCOMPARE(block.io_write.back(), 0LL);
+		QVERIFY(writeFixture(path, blockCounters(100, 100)));
+		QVERIFY(Disk::collectDiskIo(block, false, 10));
+		QCOMPARE(block.io_read.back(), 0LL);
+		QVERIFY(writeFixture(path, blockCounters(104, 108)));
+		Disk::disk_info other;
+		other.stat = path.toStdString();
+		QVERIFY(Disk::collectDiskIo(other, false, 11));
+		QVERIFY(Disk::collectDiskIo(block, false, 12));
+		QCOMPARE(block.io_read.back(), 1024LL);
+		QVERIFY(writeFixture(path, blockCounters(1, 1)));
+		QVERIFY(Disk::collectDiskIo(block, false, 13));
+		QCOMPARE(block.io_read.back(), 0LL);
+		for (int i = 0; i < VostopHistoryDepth + 1; ++i)
+			QVERIFY(Disk::collectDiskIo(block, false, 14 + i));
+		QCOMPARE(block.io_read.size(), size_t(VostopHistoryDepth));
+		QCOMPARE(block.io_write.size(), size_t(VostopHistoryDepth));
+		QCOMPARE(block.io_activity.size(), size_t(VostopHistoryDepth));
+
+		const QString first = directory.filePath("objset-1");
+		const QString second = directory.filePath("objset-2");
+		QVERIFY(writeFixture(first, zfsCounters(100, 200)));
+		QVERIFY(writeFixture(second, zfsCounters(500, 700)));
+		Disk::disk_info dataset, pool;
+		dataset.fstype = pool.fstype = "zfs";
+		dataset.stat = first.toStdString(); pool.stat = directory.path().toStdString();
+		QVERIFY(Disk::collectDiskIo(dataset, false, 1));
+		QVERIFY(Disk::collectDiskIo(pool, true, 1));
+		QVERIFY(writeFixture(first, zfsCounters(2148, 4296)));
+		QVERIFY(writeFixture(second, zfsCounters(2548, 4796)));
+		QVERIFY(Disk::collectDiskIo(dataset, false, 3));
+		QVERIFY(Disk::collectDiskIo(pool, true, 3));
+		QCOMPARE(dataset.io_read.back(), 1024LL);
+		QCOMPARE(dataset.io_write.back(), 2048LL);
+		QCOMPARE(pool.io_read.back(), 2048LL); // sum raw counters, normalize once
+		QCOMPARE(pool.io_write.back(), 4096LL);
+		QVERIFY(writeFixture(second, "bad\n"));
+		QVERIFY(!Disk::collectDiskIo(pool, true, 4));
+		QCOMPARE(pool.io_read.back(), 0LL);
+		QVERIFY(writeFixture(second, zfsCounters(5000, 6000)));
+		QVERIFY(Disk::collectDiskIo(pool, true, 8));
+		QCOMPARE(pool.io_read.back(), 0LL);
+		QVERIFY(QFile::remove(first));
+		QVERIFY(!Disk::collectDiskIo(dataset, false, 9));
+		QCOMPARE(dataset.io_read.back(), 0LL);
+		dataset.stat = second.toStdString();
+		QVERIFY(Disk::collectDiskIo(dataset, false, 10));
+		QCOMPARE(dataset.io_read.back(), 0LL);
+		pool.stat = directory.filePath("missing-pool").toStdString();
+		QVERIFY(!Disk::collectDiskIo(pool, true, 10));
+		QCOMPARE(pool.io_read.back(), 0LL);
 	}
 };
 // No application/event dispatcher: fixture updates cannot boot collectors.
