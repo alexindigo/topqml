@@ -3,6 +3,7 @@
  * See proc.h for the vendoring note and line references.
  */
 #include "proc.h"
+#include "ProcStat.h"
 
 #include "cpu_mem.h"
 #include "tools_qt.h"
@@ -13,12 +14,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <optional>
 #include <regex>
+#include <sstream>
 #include <system_error>
 #include <unistd.h>
 
@@ -53,8 +56,8 @@ namespace Proc {
 
 	detail_container detailed;
 	constexpr size_t KTHREADD = 2;
-	static std::unordered_set<size_t> kernels_procs = {KTHREADD};
 	static std::unordered_set<size_t> dead_procs;
+	static bool readIoCounters(std::istream& input, uint64_t& read, uint64_t& write);
 
 	const std::unordered_map<char, string> proc_states = {
 		{'R', "Running"},
@@ -67,7 +70,8 @@ namespace Proc {
 		{'x', "Dead"},
 		{'K', "Wakekill"},
 		{'W', "Unknown"},
-		{'P', "Parked"}
+		{'P', "Parked"},
+		{'I', "Idle"}
 	};
 
 	//* Get detailed info for selected process (btop _collect_details 3108–3203;
@@ -75,14 +79,20 @@ namespace Proc {
 	static void _collect_details(const size_t pid, const uint64_t uptime, vector<proc_info>& procs) {
 		fs::path pid_path = Shared::procPath / std::to_string(pid);
 
-		if (pid != detailed.last_pid) {
+		auto p_info = rng::find(procs, pid, &proc_info::pid);
+		const auto before = readStat(pid);
+		if (p_info == procs.end() || !isLiveState(p_info->state) || !before
+			|| before->identity.startTicks != p_info->cpu_s || !isLiveState(before->state)) {
+			detailed = {};
+			return;
+		}
+		if (pid != detailed.last_pid || p_info->cpu_s != detailed.entry.cpu_s) {
 			detailed = {};
 			detailed.last_pid = pid;
 			detailed.skip_smaps = not TopConfig::getB("proc_info_smaps");
 		}
 
 		//? Copy proc_info for process from proc vector
-		auto p_info = rng::find(procs, pid, &proc_info::pid);
 		detailed.entry = *p_info;
 
 		//? Update cpu percent deque for process cpu graph
@@ -91,7 +101,7 @@ namespace Proc {
 		while (cmp_greater(detailed.cpu_percent.size(), VostopHistoryDepth)) detailed.cpu_percent.pop_front();
 
 		//? Process runtime
-		if (detailed.entry.state != 'X') detailed.elapsed = sec_to_dhms(uptime - (detailed.entry.cpu_s / Shared::clkTck));
+		if (detailed.entry.state != 'X') detailed.elapsed = sec_to_dhms(counterDelta(uptime, detailed.entry.cpu_s / Shared::clkTck));
 		else detailed.elapsed = sec_to_dhms(detailed.entry.death_time);
 		if (detailed.elapsed.size() > 8) detailed.elapsed.resize(detailed.elapsed.size() - 3);
 
@@ -106,6 +116,8 @@ namespace Proc {
 
 		ifstream d_read;
 		string short_str;
+		detailed.io_read.clear();
+		detailed.io_write.clear();
 
 		//? Try to get RSS mem from proc/[pid]/smaps
 		detailed.memory.clear();
@@ -145,34 +157,61 @@ namespace Proc {
 		//? Get bytes read and written from proc/[pid]/io
 		if (fs::exists(pid_path / "io")) {
 			d_read.open(pid_path / "io");
-			try {
-				string name;
-				while (d_read.good()) {
-					getline(d_read, name, ':');
-					if (name.ends_with("read_bytes")) {
-						getline(d_read, short_str);
-						detailed.io_read = floating_humanizer(stoull(short_str));
-					}
-					else if (name.ends_with("write_bytes")) {
-						getline(d_read, short_str);
-						detailed.io_write = floating_humanizer(stoull(short_str));
-						break;
-					}
-					else
-						d_read.ignore(SSmax, '\n');
-				}
+			uint64_t read = 0, write = 0;
+			if (readIoCounters(d_read, read, write)) {
+				detailed.io_read = floating_humanizer(read);
+				detailed.io_write = floating_humanizer(write);
 			}
-			catch (const std::invalid_argument&) {}
-			catch (const std::out_of_range&) {}
 			d_read.close();
 		}
+		const auto after = readStat(pid);
+		if (!after || after->identity != before->identity || !isLiveState(after->state)) detailed = {};
 	}
 
-	bool set_priority(pid_t pid, int priority) { //? btop_shared.cpp 97–102
-		if (setpriority(PRIO_PROCESS, pid, priority) == 0) {
-			return true;
+	bool set_priority(pid_t pid, int priority) { //? btop_shared.cpp 97-102
+		return setpriority(PRIO_PROCESS, pid, priority) == 0;
+	}
+
+	// Read identity-scoped metadata into a candidate, never into a published row.
+	static bool readMetadata(const fs::path& path, const ProcStat& stat, proc_info& entry) {
+		entry.name = stat.comm;
+		std::ifstream cmdline(path / "cmdline");
+		if (!cmdline) return false;
+		string argument;
+		while (getline(cmdline, argument, '\0')) {
+			entry.cmd += argument + ' ';
+			if (entry.cmd.size() > 1000) {
+				entry.cmd.resize(1000);
+				break;
+			}
 		}
-		return false;
+		if (cmdline.bad()) return false;
+		if (!entry.cmd.empty()) entry.cmd.pop_back();
+		std::ifstream status(path / "status");
+		if (!status) return false;
+		string line, uid;
+		while (getline(status, line)) {
+			if (!line.starts_with("Uid:")) continue;
+			std::istringstream values(line.substr(4));
+			if (!(values >> uid)) return false;
+			break;
+		}
+		if (status.bad() || uid.empty()) return false;
+		if (uid_user.contains(uid)) entry.user = uid_user.at(uid);
+		else {
+			try {
+				const auto* user = getpwuid(stoul(uid));
+				entry.user = user && user->pw_name ? user->pw_name : uid;
+			} catch (...) { entry.user = uid; }
+		}
+		return true;
+	}
+
+	static uint64_t residentBytes(int64_t pages, uint64_t totalMemory) {
+		if (pages <= 0 || Shared::pageSize <= 0) return 0;
+		const auto pageSize = static_cast<uint64_t>(Shared::pageSize);
+		return static_cast<uint64_t>(pages) > totalMemory / pageSize
+			? totalMemory : static_cast<uint64_t>(pages) * pageSize;
 	}
 
 	auto matches_filter_row(size_t pid, const string& name, const string& cmd,
@@ -219,8 +258,6 @@ namespace Proc {
 			current_rev = reverse;
 		}
 		ifstream pread;
-		string long_string;
-		string short_str;
 
 		static vector<size_t> found;
 
@@ -230,28 +267,17 @@ namespace Proc {
 		const int cmult = (per_core) ? Shared::coreCount : 1;
 		bool got_detailed = false;
 
-		static size_t proc_clear_count{};
-
 		//* Use pids from last update if only changing filter, sorting or tree options
 		if (no_update and not current_procs.empty()) {
-			if (show_detailed and v_detailed_pid != detailed.last_pid) _collect_details(v_detailed_pid, round(uptime), current_procs);
+			if (show_detailed) _collect_details(v_detailed_pid, round(uptime), current_procs);
+			else detailed = {};
 		}
 		//* ---------------------------------------------Collection start----------------------------------------------
 		else {
 			should_filter = true;
 			found.clear();
 
-			//? First make sure kernel proc cache is cleared.
-			if (should_filter_kernel and ++proc_clear_count >= 256) {
-				//? Clearing the cache is used in the event of a pid wrap around.
-				//? In that event processes that acquire old kernel pids would also be filtered out so we need to manually clean the cache every now and then.
-				kernels_procs.clear();
-				kernels_procs.emplace(KTHREADD);
-				proc_clear_count = 0;
-			}
-
 			auto totalMem = Mem::get_totalMem();
-			int totalMem_len = to_string(totalMem >> 10).size();
 
 			//? Update uid_user map if /etc/passwd changed since last run
 			if (not Shared::passwd_path.empty() and fs::last_write_time(Shared::passwd_path) != passwd_time) {
@@ -280,8 +306,12 @@ namespace Proc {
 			pread.open(Shared::procPath / "stat");
 			if (pread.good()) {
 				pread.ignore(SSmax, ' ');
-				int i = 0;
-				for (uint64_t times; i < 8 and pread >> times; cputimes += times, i++);
+				for (int i = 0; i < 8; ++i) {
+					uint64_t times = 0;
+					if (!(pread >> times) || times > std::numeric_limits<uint64_t>::max() - cputimes)
+						throw std::runtime_error("Incomplete /proc/stat CPU counters");
+					cputimes += times;
+				}
 			}
 			else throw std::runtime_error("Failure to read /proc/stat");
 			pread.close();
@@ -290,177 +320,56 @@ namespace Proc {
 			for (const auto& d: fs::directory_iterator(Shared::procPath)) {
 				if (pread.is_open()) pread.close();
 
-				const string pid_str = d.path().filename();
-				if (not isdigit(pid_str[0])) continue;
+				const auto parsedPid = parsePid(d.path().filename().string());
+				if (!parsedPid) continue;
+				const size_t pid = static_cast<size_t>(*parsedPid);
+				const auto stat = readStat(pid);
+				if (!stat) continue;
+				if (should_filter_kernel && (pid == KTHREADD || stat->ppid == KTHREADD)) continue;
 
-				const size_t pid = stoul(pid_str);
-
-				if (should_filter_kernel and kernels_procs.contains(pid)) {
-					continue;
-				}
-
-				found.push_back(pid);
-
-				//? Check if pid already exists in current_procs
 				auto find_old = rng::find(current_procs, pid, &proc_info::pid);
-				bool no_cache{};
-				//? Only add new processes if not paused
-				if (find_old == current_procs.end()) {
-					if (not pause_proc_list) {
-						current_procs.push_back({pid});
-						find_old = current_procs.end() - 1;
-						no_cache = true;
-					}
-					else continue;
-				}
-				else if (dead_procs.contains(pid)) continue;
-
-				auto& new_proc = *find_old;
-
-				//? Get program name, command and username
-				if (no_cache) {
-					pread.open(d.path() / "comm");
-					if (not pread.good()) continue;
-					getline(pread, new_proc.name);
-					pread.close();
-					//? Check for whitespace characters in name and set offset to get correct fields from stat file
-					new_proc.name_offset = rng::count(new_proc.name, ' ');
-
-					pread.open(d.path() / "cmdline");
-					if (not pread.good()) continue;
-					long_string.clear();
-					while(getline(pread, long_string, '\0')) {
-						new_proc.cmd += long_string + ' ';
-						if (new_proc.cmd.size() > 1000) {
-							new_proc.cmd.resize(1000);
-							break;
-						}
-					}
-					pread.close();
-					if (not new_proc.cmd.empty()) new_proc.cmd.pop_back();
-
-					pread.open(d.path() / "status");
-					if (not pread.good()) continue;
-					string uid;
-					string line;
-					while (pread.good()) {
-						getline(pread, line, ':');
-						if (line == "Uid") {
-							pread.ignore();
-							getline(pread, uid, '\t');
-							break;
-						} else {
-							pread.ignore(SSmax, '\n');
-						}
-					}
-					pread.close();
-					if (uid_user.contains(uid)) {
-						new_proc.user = uid_user.at(uid);
-					}
-					else {
-						try {
-							struct passwd* udet;
-							udet = getpwuid(stoi(uid));
-							if (udet != nullptr and udet->pw_name != nullptr) {
-								new_proc.user = string(udet->pw_name);
-							}
-							else {
-								new_proc.user = uid;
-							}
-						}
-						catch (...) { new_proc.user = uid; }
-					}
-				}
-
-				//? Parse /proc/[pid]/stat
-				pread.open(d.path() / "stat");
-				if (not pread.good()) continue;
-
-				const auto& offset = new_proc.name_offset;
-				short_str.clear();
-				int x = 0, next_x = 3;
-
-				uint64_t cpu_t = 0;
-				try {
-					for (;;) {
-						while (pread.good() and ++x < next_x + offset) pread.ignore(SSmax, ' ');
-						if (not pread.good()) break;
-						else getline(pread, short_str, ' ');
-
-						switch (x-offset) {
-							case 3: //? Process state
-								new_proc.state = short_str.at(0);
-								if (new_proc.ppid != 0) next_x = 14;
-								continue;
-							case 4: //? Parent pid
-								new_proc.ppid = stoull(short_str);
-								next_x = 14;
-								continue;
-							case 14: //? Process utime
-								cpu_t = stoull(short_str);
-								continue;
-							case 15: //? Process stime
-								cpu_t += stoull(short_str);
-								next_x = 19;
-								continue;
-							case 19: //? Nice value
-								new_proc.p_nice = stoll(short_str);
-								continue;
-							case 20: //? Number of threads
-								new_proc.threads = stoull(short_str);
-								if (new_proc.cpu_s == 0) {
-									next_x = 22;
-									new_proc.cpu_t = cpu_t;
-								}
-								else
-									next_x = 24;
-								continue;
-							case 22: //? Get cpu seconds if missing
-								new_proc.cpu_s = stoull(short_str);
-								next_x = 24;
-								continue;
-							case 24: //? RSS memory (can be inaccurate, but parsing smaps increases total cpu usage by ~20x)
-								if (cmp_greater(short_str.size(), totalMem_len))
-									new_proc.mem = totalMem;
-								else
-									new_proc.mem = stoull(short_str) * Shared::pageSize;
-						}
-						break;
-					}
-
-				}
-				catch (const std::invalid_argument&) { continue; }
-				catch (const std::out_of_range&) { continue; }
-
-				pread.close();
-
-				if (should_filter_kernel and new_proc.ppid == KTHREADD) {
-					kernels_procs.emplace(new_proc.pid);
-					found.pop_back();
-				}
-
-				if (x-offset < 24) continue;
+				const bool no_cache = find_old == current_procs.end()
+					|| find_old->cpu_s != stat->identity.startTicks || dead_procs.contains(pid);
+				// Frozen membership belongs to identities, never their reusable PID slots.
+				if (pause_proc_list && no_cache) continue;
+				proc_info new_proc = no_cache ? proc_info{pid} : *find_old;
+				if (no_cache && !readMetadata(d.path(), *stat, new_proc)) continue;
+				new_proc.cpu_s = stat->identity.startTicks;
+				new_proc.state = stat->state;
+				new_proc.ppid = stat->ppid;
+				new_proc.p_nice = stat->nice;
+				new_proc.threads = stat->threads;
+				new_proc.mem = residentBytes(stat->rssPages, totalMem);
+				const uint64_t cpu_t = stat->userTicks + stat->systemTicks;
 
 				//? Get RSS memory from /proc/[pid]/statm if value from /proc/[pid]/stat looks wrong
 				if (new_proc.mem >= totalMem) {
 					pread.open(d.path() / "statm");
 					if (not pread.good()) continue;
 					pread.ignore(SSmax, ' ');
-					pread >> new_proc.mem;
-					new_proc.mem *= Shared::pageSize;
+					int64_t pages = 0;
+					if (!(pread >> pages)) continue;
+					new_proc.mem = residentBytes(pages, totalMem);
 					pread.close();
 				}
+				const auto after = readStat(pid);
+				if (!after || after->identity != stat->identity) continue;
+				new_proc.state = after->state;
 
 				//? Process cpu usage since last update
-				new_proc.cpu_p = clamp(round(cmult * 1000 * (cpu_t - new_proc.cpu_t) / max((uint64_t)1, cputimes - old_cputimes)) / 10.0, 0.0, 100.0 * Shared::coreCount);
+				const uint64_t delta = no_cache ? 0 : counterDelta(cpu_t, new_proc.cpu_t);
+				new_proc.cpu_p = clamp(round(cmult * 1000.0 * delta / max(uint64_t(1), counterDelta(cputimes, old_cputimes))) / 10.0, 0.0, 100.0 * Shared::coreCount);
 
 				//? Process cumulative cpu usage since process start
 				new_proc.cpu_c = (double)cpu_t / max(1.0, (uptime * Shared::clkTck) - new_proc.cpu_s);
 
 				//? Update cached value with latest cpu times
 				new_proc.cpu_t = cpu_t;
+				found.push_back(pid);
+				if (find_old == current_procs.end()) current_procs.push_back(std::move(new_proc));
+				else *find_old = std::move(new_proc);
 
-				if (show_detailed and not got_detailed and new_proc.pid == v_detailed_pid) {
+				if (show_detailed and not got_detailed and pid == v_detailed_pid) {
 					got_detailed = true;
 				}
 			}
@@ -476,7 +385,7 @@ namespace Proc {
 				const bool keep_dead_proc_usage = TopConfig::getB("keep_dead_proc_usage");
 				for (auto& r : current_procs) {
 					if (rng::find(found, r.pid) == found.end()) {
-						if (r.state != 'X') r.death_time = round(uptime) - (r.cpu_s / Shared::clkTck);
+						if (r.state != 'X') r.death_time = counterDelta(static_cast<uint64_t>(round(uptime)), r.cpu_s / Shared::clkTck);
 						r.state = 'X';
 						dead_procs.emplace(r.pid);
 						//? Reset cpu usage for dead processes if paused and option is set
@@ -494,6 +403,7 @@ namespace Proc {
 			if (show_detailed and got_detailed) {
 				_collect_details(v_detailed_pid, round(uptime), current_procs);
 			}
+			else detailed = {};
 
 			old_cputimes = cputimes;
 		}
@@ -530,6 +440,7 @@ namespace Proc {
 
 		struct IoCache {
 			uint64_t read = 0, write = 0;   //? last absolute byte counters
+			uint64_t startTicks = 0;
 			double uptime = 0.0;            //? tick timestamp
 			bool valid = false;
 		};
@@ -550,6 +461,11 @@ namespace Proc {
 	}
 
 	Category classify_category(size_t pid, uint64_t ppid, uint64_t starttime) {
+		const auto before = readStat(pid);
+		if (!before || before->identity.startTicks != starttime || !isLiveState(before->state)) {
+			cgroup_cache.erase(pid);
+			return Category::Background;
+		}
 		auto cache = cgroup_cache.find(pid);
 		if (cache != cgroup_cache.end() and cache->second.valid and cache->second.starttime == starttime)
 			return cache->second.category;
@@ -559,7 +475,7 @@ namespace Proc {
 		if (pid == 1 or (ppid == 2 and pid != 1))
 			cat = Category::System;
 		else {
-			std::ifstream cg("/proc/" + std::to_string(pid) + "/cgroup");
+			std::ifstream cg(Shared::procPath / std::to_string(pid) / "cgroup");
 			if (cg.good()) {
 				//? Machines can emit v1 lines (e.g. "1:net_cls:/") before the v2
 				//? unified line — scan for "0::<path>" instead of trusting line 1.
@@ -581,6 +497,11 @@ namespace Proc {
 			}
 		}
 
+		const auto after = readStat(pid);
+		if (!after || after->identity != before->identity || !isLiveState(after->state)) {
+			cgroup_cache.erase(pid);
+			return Category::Background;
+		}
 		CgroupCache entry;
 		entry.starttime = starttime;
 		entry.category = cat;
@@ -589,47 +510,55 @@ namespace Proc {
 		return cat;
 	}
 
-	bool io_rates(size_t pid, double& readRate, double& writeRate) {
-		readRate = writeRate = 0.0;
-		std::ifstream io("/proc/" + std::to_string(pid) + "/io");
-		if (not io.good())
-			return false; //? EACCES or gone → "—"
-
-		uint64_t read_bytes = 0, write_bytes = 0;
-		try {
-			string name, value;
-			while (io.good()) {
-				getline(io, name, ':');
-				if (name.ends_with("read_bytes")) {
-					getline(io, value);
-					read_bytes = stoull(value);
-				}
-				else if (name.ends_with("write_bytes")) {
-					getline(io, value);
-					write_bytes = stoull(value);
-					break;
-				}
-				else
-					io.ignore(SSmax, '\n');
-			}
+	static bool readIoCounters(std::istream& input, uint64_t& read, uint64_t& write) {
+		bool haveRead = false, haveWrite = false;
+		string line;
+		while (getline(input, line)) {
+			std::istringstream fields(line);
+			string key, text, extra;
+			if (!(fields >> key) || (key != "read_bytes:" && key != "write_bytes:")) continue;
+			if (!(fields >> text) || (fields >> extra)) return false;
+			uint64_t value = 0;
+			const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+			if (error != std::errc{} || end != text.data() + text.size()) return false;
+			if (key == "read_bytes:") { read = value; haveRead = true; }
+			else { write = value; haveWrite = true; }
 		}
-		catch (const std::invalid_argument&) { return false; }
-		catch (const std::out_of_range&) { return false; }
+		return !input.bad() && haveRead && haveWrite;
+	}
+
+	bool io_rates(size_t pid, uint64_t startTicks, double& readRate, double& writeRate) {
+		readRate = writeRate = 0.0;
+		const auto before = readStat(pid);
+		if (!before || before->identity.startTicks != startTicks || !isLiveState(before->state)) {
+			io_cache.erase(pid);
+			return false;
+		}
+		std::ifstream io(Shared::procPath / std::to_string(pid) / "io");
+		uint64_t read_bytes = 0, write_bytes = 0;
+		if (!io || !readIoCounters(io, read_bytes, write_bytes)) {
+			io_cache.erase(pid);
+			return false;
+		}
+		const auto after = readStat(pid);
+		if (!after || after->identity != before->identity || !isLiveState(after->state)) {
+			io_cache.erase(pid);
+			return false;
+		}
 
 		auto cache = io_cache.find(pid);
-		if (cache == io_cache.end() or not cache->second.valid) {
-			io_cache[pid] = {read_bytes, write_bytes, tick_uptime, true};
+		if (cache == io_cache.end() or not cache->second.valid or cache->second.startTicks != startTicks) {
+			io_cache[pid] = {read_bytes, write_bytes, startTicks, tick_uptime, true};
 			return false; //? first observation — no rate yet
 		}
 
 		const double dt = tick_uptime - cache->second.uptime;
-		if (dt <= 0.0)
+		if (dt <= 0.0) {
+			cache->second = {read_bytes, write_bytes, startTicks, tick_uptime, true};
 			return false;
-		readRate = static_cast<double>(read_bytes - cache->second.read) / dt;
-		writeRate = static_cast<double>(write_bytes - cache->second.write) / dt;
-		//? Rollover/underflow guard (counters never decrease; clamp negatives)
-		if (readRate < 0.0) readRate = 0.0;
-		if (writeRate < 0.0) writeRate = 0.0;
+		}
+		readRate = static_cast<double>(counterDelta(read_bytes, cache->second.read)) / dt;
+		writeRate = static_cast<double>(counterDelta(write_bytes, cache->second.write)) / dt;
 		cache->second.read = read_bytes;
 		cache->second.write = write_bytes;
 		cache->second.uptime = tick_uptime;
@@ -652,21 +581,38 @@ namespace Proc {
 		}
 	}
 
-	vector<string> open_files(size_t pid, size_t cap) {
-		vector<string> out;
-		const fs::path fd_dir = Shared::procPath / std::to_string(pid) / "fd";
-		std::error_code ec;
-		if (not fs::is_directory(fd_dir, ec))
+	OpenFilesResult open_files(Identity identity, size_t cap) {
+		OpenFilesResult out;
+		const auto before = identity.pid > 0 ? readStat(identity.pid) : std::nullopt;
+		if (!before || before->identity != identity || !isLiveState(before->state)) {
+			out.error = "Process identity is no longer live or accessible";
 			return out;
-		for (const auto& entry : fs::directory_iterator(fd_dir, ec)) {
-			if (out.size() >= cap) break;
+		}
+		const fs::path fd_dir = Shared::procPath / std::to_string(identity.pid) / "fd";
+		std::error_code ec;
+		fs::directory_iterator entry(fd_dir, ec), end;
+		while (!ec && entry != end && out.files.size() < cap) {
 			char buf[4096];
-			const ssize_t len = readlink(entry.path().c_str(), buf, sizeof(buf) - 1);
+			const ssize_t len = readlink(entry->path().c_str(), buf, sizeof(buf) - 1);
+			const int error = errno;
 			if (len > 0) {
 				buf[len] = '\0';
-				out.emplace_back(buf);
+				out.files.emplace_back(buf);
+			} else if (len < 0 && error != ENOENT) {
+				ec = std::error_code(error, std::generic_category());
+				break;
 			}
+			entry.increment(ec);
 		}
+		const auto after = readStat(identity.pid);
+		if (ec) out.error = ec.message();
+		else if (!after || after->identity != identity || !isLiveState(after->state))
+			out.error = "Process identity changed or exited during file collection";
+		if (!out.error.empty()) {
+			out.files.clear();
+			return out;
+		}
+		out.valid = true;
 		return out;
 	}
 

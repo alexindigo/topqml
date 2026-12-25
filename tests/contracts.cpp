@@ -88,6 +88,114 @@ private slots:
 		QCOMPARE(model.data(model.index(0, 0), ProcessModel::GpuPctRole).toDouble(), -1.0);
 		QVERIFY(!model.data(model.index(0, ProcessModel::GpuCol), Qt::DisplayRole).isValid());
 	}
+	void selectionIdentityAndReplies() {
+		auto& model = ProcessModel::instance();
+		model.update({});
+		ProcSnapshot snapshot;
+		ProcSnapshot::Row a, b;
+		a.pid = 42; a.startTicks = 9007199254740993ULL; a.name = "row A"; a.state = 'S';
+		b.pid = 43; b.startTicks = 0; b.name = "row B"; b.state = 'I';
+		snapshot.rows = {a, b}; model.update(snapshot);
+		QCOMPARE(model.roleNames().value(ProcessModel::IdentityRole), QByteArray("identity"));
+		QCOMPARE(model.data(model.index(0, 0), ProcessModel::IdentityRole).toString(), QString("42:9007199254740993"));
+		QSignalSpy identities(&model, &ProcessModel::selectedIdentityChanged);
+		QSignalSpy pids(&model, &ProcessModel::selectedPidChanged);
+		QSignalSpy details(&model, &ProcessModel::detailChanged);
+		QSignalSpy files(&model, &ProcessModel::openFilesChanged);
+		QVERIFY(model.selectIdentity("42:9007199254740993"));
+		QCOMPARE(identities.size(), 1); QCOMPARE(pids.size(), 1);
+		QCOMPARE(details.size(), 1); QCOMPARE(files.size(), 1);
+		const auto captured = model.captureSelectedTarget();
+		QCOMPARE(captured.value("identity").toString(), model.selectedIdentity());
+		QCOMPARE(captured.value("name").toString(), QString("row A"));
+		QCOMPARE(captured.value("pid").toULongLong(), quint64(42));
+		ProcDetailSnapshot detail;
+		detail.pid = a.pid; detail.startTicks = a.startTicks; detail.generation = model.m_selectionGeneration;
+		detail.valid = true; detail.state = 'S'; detail.name = "async A"; detail.status = "sleeping";
+		detail.elapsed = "1h"; detail.parent = "parent"; detail.ppid = 1; detail.memBytes = 4096; detail.threads = 2;
+		OpenFilesSnapshot reply;
+		reply.pid = a.pid; reply.startTicks = a.startTicks; reply.generation = model.m_openFilesGeneration;
+		reply.valid = true; reply.files = {"/fixture/A"};
+		model.detailUpdated(detail); model.openFilesUpdated(reply);
+		QVERIFY(model.detailValid()); QCOMPARE(model.detailName(), QString("async A"));
+		QVERIFY(model.openFilesValid()); QCOMPARE(model.openFiles(), reply.files);
+		QCOMPARE(model.captureSelectedTarget().value("name").toString(), QString("row A"));
+		model.setSelectedPid(42);
+		QCOMPARE(identities.size(), 1); // no new request for the same incarnation
+		QVERIFY(model.selectIdentity("43:0"));
+		QVERIFY(!model.detailValid()); QVERIFY(!model.openFilesValid()); QVERIFY(model.openFilesError().isEmpty());
+		QVERIFY(model.detailName().isEmpty()); QVERIFY(model.detailStatus().isEmpty());
+		QVERIFY(model.detailElapsed().isEmpty()); QVERIFY(model.detailParent().isEmpty()); QVERIFY(model.detailState().isEmpty());
+		QCOMPARE(model.detailPpid(), quint64(0)); QCOMPARE(model.detailMemBytes(), quint64(0)); QCOMPARE(model.detailThreads(), quint64(0));
+		QVERIFY(model.openFiles().isEmpty());
+		const auto afterB = details.size(); const auto filesAfterB = files.size();
+		model.detailUpdated(detail); model.openFilesUpdated(reply);
+		QCOMPARE(details.size(), afterB); QCOMPARE(files.size(), filesAfterB);
+		QVERIFY(model.selectIdentity("42:9007199254740993"));
+		const auto afterA = details.size(); const auto filesAfterA = files.size();
+		model.detailUpdated(detail); model.openFilesUpdated(reply); // A->B->A rejects both earlier generations
+		QCOMPARE(details.size(), afterA); QCOMPARE(files.size(), filesAfterA);
+		detail.generation = model.m_selectionGeneration; model.detailUpdated(detail);
+		reply.generation = model.m_openFilesGeneration; model.openFilesUpdated(reply);
+		QVERIFY(model.detailValid()); QVERIFY(model.openFilesValid());
+		auto wrongDetail = detail; ++wrongDetail.startTicks; wrongDetail.name = "wrong incarnation";
+		auto wrongFiles = reply; ++wrongFiles.startTicks; wrongFiles.files = {"wrong incarnation"};
+		model.detailUpdated(wrongDetail); model.openFilesUpdated(wrongFiles);
+		QCOMPARE(model.detailName(), QString("async A")); QCOMPARE(model.openFiles(), reply.files);
+		model.requestOpenFiles(42);
+		const auto beforeStale = files.size(); model.openFilesUpdated(reply);
+		QCOMPARE(files.size(), beforeStale);
+		reply.generation = model.m_openFilesGeneration; reply.files.clear(); model.openFilesUpdated(reply);
+		QVERIFY(model.openFilesValid()); QVERIFY(model.openFiles().isEmpty()); QVERIFY(model.openFilesError().isEmpty());
+		reply.valid = false; reply.error = "permission denied"; reply.files = {"must not leak"}; model.openFilesUpdated(reply);
+		QVERIFY(!model.openFilesValid()); QVERIFY(model.openFiles().isEmpty());
+		QCOMPARE(model.openFilesError(), QString("permission denied"));
+		detail.valid = false; model.detailUpdated(detail); QVERIFY(model.detailName().isEmpty());
+		QVERIFY(model.selectIdentity("")); QVERIFY(model.captureSelectedTarget().isEmpty());
+		QVERIFY(model.openFilesError().isEmpty());
+	}
+	void selectionReuseExitAndScanErrors() {
+		auto& model = ProcessModel::instance(); model.update({});
+		ProcSnapshot snapshot; ProcSnapshot::Row row;
+		row.pid = 42; row.startTicks = 10; row.state = 'S'; row.name = "original";
+		snapshot.rows = {row}; snapshot.numpids = snapshot.totalProcs = 1; snapshot.threadsTotal = 2;
+		model.update(snapshot); model.setSelectedPid(42);
+		QCOMPARE(model.selectedIdentity(), QString("42:10"));
+		for (const auto& token : {"0:10", "-1:10", "2147483648:10", "42:-1", "42:18446744073709551616", "42:11", "42:10:1"})
+			QVERIFY(!model.selectIdentity(QString::fromLatin1(token)));
+		QCOMPARE(model.selectedIdentity(), QString("42:10"));
+		ProcSnapshot failed; failed.valid = false; failed.error = "scan failed";
+		model.update(failed);
+		QCOMPARE(model.rowCount(), 1); QCOMPARE(model.totalProcs(), 1); QCOMPARE(model.selectedIdentity(), QString("42:10"));
+		QSignalSpy changes(&model, &QAbstractItemModel::dataChanged);
+		QSignalSpy selection(&model, &ProcessModel::selectedIdentityChanged);
+		snapshot.rows[0].startTicks = 11; model.update(snapshot);
+		QCOMPARE(changes.size(), 1); QCOMPARE(selection.size(), 1);
+		QCOMPARE(model.selectedPid(), quint64(0)); QVERIFY(model.captureSelectedTarget().isEmpty());
+		QVERIFY(!model.selectIdentity("42:10")); model.setSelectedPid(42);
+		QCOMPARE(model.selectedIdentity(), QString("42:11"));
+		for (char dead : {'X', 'x', 'Z'}) {
+			snapshot.rows[0].state = dead; model.update(snapshot);
+			QVERIFY(model.selectedIdentity().isEmpty()); QVERIFY(!model.selectIdentity("42:11"));
+			model.setSelectedPid(42); QCOMPARE(model.selectedPid(), quint64(0));
+			snapshot.rows[0].state = 'S'; model.update(snapshot); model.setSelectedPid(42);
+		}
+		ProcDetailSnapshot detail;
+		detail.pid = 42; detail.startTicks = 11; detail.generation = model.m_selectionGeneration;
+		detail.state = 'S'; detail.valid = true; detail.name = "exiting";
+		model.detailUpdated(detail); QVERIFY(model.detailValid());
+		QSignalSpy detailChanges(&model, &ProcessModel::detailChanged);
+		QSignalSpy fileChanges(&model, &ProcessModel::openFilesChanged);
+		model.update({});
+		QCOMPARE(model.rowCount(), 0); QCOMPARE(model.totalProcs(), 0); QCOMPARE(model.threadsTotal(), quint64(0));
+		QVERIFY(model.selectedIdentity().isEmpty()); QVERIFY(model.captureSelectedTarget().isEmpty());
+		QVERIFY(!model.detailValid()); QVERIFY(model.detailName().isEmpty());
+		QCOMPARE(detailChanges.size(), 1); QCOMPARE(fileChanges.size(), 1);
+		row.pid = std::numeric_limits<quint64>::max(); snapshot.rows = {row}; model.update(snapshot);
+		QVERIFY(model.data(model.index(0, 0), ProcessModel::IdentityRole).toString().isEmpty());
+		model.setSelectedPid(row.pid); QCOMPARE(model.selectedPid(), quint64(0));
+		model.update({});
+	}
 	void intervals_data() {
 		QTest::addColumn<QVariant>("input"); QTest::addColumn<int>("expected");
 		QTest::newRow("integer") << QVariant(17) << 17;

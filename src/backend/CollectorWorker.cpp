@@ -20,11 +20,6 @@
 
 Q_LOGGING_CATEGORY(vostopWorker, "vostop.worker")
 
-CollectorWorker* CollectorWorker::instance() {
-	static CollectorWorker inst;
-	return &inst;
-}
-
 quint64 CollectorWorker::readMeminfoKib(const std::string& key) { //? /proc/meminfo "Key: N kB" → N
 	std::ifstream mi("/proc/meminfo");
 	std::string name;
@@ -174,12 +169,17 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 
 	//? Stolen proc scan (same worker tick, plan: "same worker thread, same snapshot pattern")
 	ProcSnapshot ps;
+	ProcDetailSnapshot detail;
+	detail.pid = m_selectedIdentity.pid;
+	detail.startTicks = m_selectedIdentity.startTicks;
+	detail.generation = m_selectionGeneration;
 	auto ema = [](double oldMs, double sampleMs) {
 		return oldMs == 0.0 ? sampleMs : 0.9 * oldMs + 0.1 * sampleMs;
 	};
 	QElapsedTimer collectTimer;
 	collectTimer.start();
 	try {
+		syncDetailTarget();
 		const auto& procs = Proc::collect(false);
 		m_collectMs = ema(m_collectMs, static_cast<double>(collectTimer.nsecsElapsed()) / 1e6);
 		ps.rows.reserve(static_cast<qsizetype>(procs.size()));
@@ -195,6 +195,7 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 		for (const auto& p : procs) {
 			ProcSnapshot::Row row;
 			row.pid = p.pid;
+			row.startTicks = p.cpu_s;
 			row.name = QString::fromStdString(p.name);
 			row.cmd = QString::fromStdString(p.cmd);
 			row.user = QString::fromStdString(p.user);
@@ -207,7 +208,7 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 			//? Parity: per-process disk I/O rates (EACCES → ioKnown=false → "—")
 			if (ioReads) {
 				ioTimer.start();
-				row.ioKnown = Proc::io_rates(p.pid, row.ioReadRate, row.ioWriteRate);
+				row.ioKnown = Proc::io_rates(p.pid, p.cpu_s, row.ioReadRate, row.ioWriteRate);
 				ioNanos += ioTimer.nsecsElapsed();
 			} else {
 				row.ioKnown = false;
@@ -222,26 +223,28 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 		m_rowsMs = ema(m_rowsMs, static_cast<double>(rowsTimer.nsecsElapsed()) / 1e6);
 		m_ioMs = ema(m_ioMs, static_cast<double>(ioNanos) / 1e6);
 
-		//? Detail readout for the selected pid (stolen _collect_details)
-		if (Proc::detailed_pid.load() != 0 and not procs.empty()) {
-			ProcDetailSnapshot ds;
+		// The collector's PID-only compatibility target never selects a new incarnation.
+		if (m_selectedIdentity.pid > 0) {
 			const auto& e = Proc::detailed.entry;
-			ds.pid = e.pid;
-			ds.name = QString::fromStdString(e.name);
-			ds.user = QString::fromStdString(e.user);
-			ds.status = QString::fromStdString(Proc::detailed.status);
-			ds.elapsed = QString::fromStdString(Proc::detailed.elapsed);
-			ds.parent = QString::fromStdString(Proc::detailed.parent);
-			ds.memBytes = e.mem;
-			ds.cpuPct = e.cpu_p;
-			ds.threads = e.threads;
-			ds.ppid = e.ppid;
-			ds.state = e.state;
-			ds.ioRead = 0; ds.ioWrite = 0; //? raw io shown via model roles; detail pane shows rates
-			ds.valid = true;
-			emit procDetailUpdated(ds);
+			if (e.pid == static_cast<size_t>(m_selectedIdentity.pid)
+				&& e.cpu_s == m_selectedIdentity.startTicks && Proc::isLiveState(e.state)) {
+				detail.name = QString::fromStdString(e.name);
+				detail.user = QString::fromStdString(e.user);
+				detail.status = QString::fromStdString(Proc::detailed.status);
+				detail.elapsed = QString::fromStdString(Proc::detailed.elapsed);
+				detail.parent = QString::fromStdString(Proc::detailed.parent);
+				detail.memBytes = e.mem;
+				detail.cpuPct = e.cpu_p;
+				detail.threads = e.threads;
+				detail.ppid = e.ppid;
+				detail.state = e.state;
+				detail.valid = true;
+			}
 		}
 	} catch (const std::exception& e) {
+		ps = {};
+		ps.valid = false;
+		ps.error = QString::fromLocal8Bit(e.what());
 		qCWarning(vostopWorker) << "proc collect failed:" << e.what();
 	}
 
@@ -377,8 +380,8 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 
 	//? Merge per-pid GPU into the proc snapshot rows (reserved gpuPct role, phase 3)
 	for (auto& row : ps.rows) {
-		if (const auto it = procGpu.constFind(row.pid); it != procGpu.constEnd() and it->valid)
-			row.gpuPct = it->busyPct;
+		if (const auto it = procGpu.constFind(row.pid); it != procGpu.constEnd())
+			row.gpuPct = GpuProcs::matchingBusy(it.value(), row.startTicks, row.state);
 		else
 			row.gpuPct = -1.0; //? "—" (own-user only; same rule as /proc/<pid>/io)
 	}
@@ -408,8 +411,8 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 
 	emit cpuUpdated(cs);
 	emit memUpdated(ms);
-	if (not ps.rows.isEmpty())
-		emit procUpdated(ps);
+	emit procUpdated(ps);
+	emit procDetailUpdated(detail);
 	emit diskUpdated(ds);
 	emit netUpdated(ns);
 	emit gpuUpdated(gs);
@@ -468,11 +471,29 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 	}
 }
 
-void CollectorWorker::gatherOpenFiles(quint64 pid) {
+void CollectorWorker::selectProcess(Proc::Identity identity, quint64 generation) {
+	m_selectedIdentity = identity.pid > 0 ? identity : Proc::Identity{};
+	m_selectionGeneration = generation;
+	Proc::detailed = {};
+	syncDetailTarget();
+}
+
+void CollectorWorker::syncDetailTarget() {
+	const auto stat = m_selectedIdentity.pid > 0 ? Proc::readStat(m_selectedIdentity.pid) : std::nullopt;
+	const bool live = stat && stat->identity == m_selectedIdentity && Proc::isLiveState(stat->state);
+	Proc::detailed_pid = live ? static_cast<size_t>(m_selectedIdentity.pid) : 0;
+	if (!live) Proc::detailed = {};
+}
+
+void CollectorWorker::gatherOpenFiles(Proc::Identity identity, quint64 generation) {
 	OpenFilesSnapshot snap;
-	snap.pid = pid;
-	const auto files = Proc::open_files(pid);
-	for (const auto& f : files)
+	snap.pid = identity.pid;
+	snap.startTicks = identity.startTicks;
+	snap.generation = generation;
+	const auto result = Proc::open_files(identity);
+	snap.valid = result.valid;
+	snap.error = QString::fromStdString(result.error);
+	for (const auto& f : result.files)
 		snap.files.append(QString::fromStdString(f));
 	emit openFilesUpdated(snap);
 }

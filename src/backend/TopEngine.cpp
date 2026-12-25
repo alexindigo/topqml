@@ -78,3 +78,25 @@ void TopEngine::ensureStarted() {
 		QTimer::singleShot(0, QCoreApplication::instance(), [] { (void)engine(); });
 	});
 }
+
+void TopEngine::selectProcess(Proc::Identity identity, quint64 generation) {
+	ensureStarted();
+	if (!QCoreApplication::instance()) return;
+	QMetaObject::invokeMethod(QCoreApplication::instance(), [identity, generation] {
+		auto* worker = engine().worker;
+		QMetaObject::invokeMethod(worker, [worker, identity, generation] {
+			worker->selectProcess(identity, generation);
+		}, Qt::QueuedConnection);
+	}, Qt::QueuedConnection);
+}
+
+void TopEngine::requestOpenFiles(Proc::Identity identity, quint64 generation) {
+	ensureStarted();
+	if (!QCoreApplication::instance()) return;
+	QMetaObject::invokeMethod(QCoreApplication::instance(), [identity, generation] {
+		auto* worker = engine().worker;
+		QMetaObject::invokeMethod(worker, [worker, identity, generation] {
+			worker->gatherOpenFiles(identity, generation);
+		}, Qt::QueuedConnection);
+	}, Qt::QueuedConnection);
+}

@@ -26,6 +26,8 @@ set(TOPQML_SOURCES
     src/collect/psi.cpp
     src/collect/proc.h
     src/collect/proc.cpp
+    src/collect/ProcStat.h
+    src/collect/ProcStat.cpp
     src/collect/disk_net.h
     src/collect/disk_net.cpp
     src/collect/DiskRates.h

@@ -12,7 +12,7 @@
  * removed; tree block/`tree_sort`/`_tree_gen`/`_collect_prefixes`/
  * `toggle_tree_collapse`/`_auto_collapse_oversized` NOT stolen (tree cut from
  * MVP, ppid kept as a plain column); show_detailed/detailed_pid →
- * Proc::detailed_pid driven by the UI selection. Sort/filter live in
+ * Proc::detailed_pid driven only by the worker's identity selection. Sort/filter live in
  * ProcessModel/QSortFilterProxyModel per the plan's steal mapping; the
  * "cpu lazy" special order is expressed as plain cpu-descending there.
  */
@@ -27,6 +27,7 @@
 #include <vector>
 
 #include <sys/types.h>
+#include "ProcStat.h"
 
 namespace Proc {
 	extern std::atomic<int> numpids;
@@ -44,7 +45,6 @@ namespace Proc {
 		std::string cmd{};
 		std::string short_cmd{};
 		size_t threads{};
-		int name_offset{};
 		std::string user{};
 		uint64_t mem{};
 		double cpu_p{};
@@ -98,10 +98,15 @@ namespace Proc {
 
 	//* Per-tick disk-I/O rates from /proc/<pid>/io (read_bytes/write_bytes, Δ/Δt).
 	//* Returns false when unreadable (EACCES — other users' processes → "—").
-	bool io_rates(size_t pid, double& readRate, double& writeRate);
+	bool io_rates(size_t pid, uint64_t startTicks, double& readRate, double& writeRate);
 
 	//* Open files of pid via readlink of /proc/<pid>/fd/* (own-user only; capped list)
-	std::vector<std::string> open_files(size_t pid, size_t cap = 100);
+	struct OpenFilesResult {
+		std::vector<std::string> files;
+		bool valid = false;
+		std::string error;
+	};
+	OpenFilesResult open_files(Identity identity, size_t cap = 100);
 
 	//* Call at the start of each collect tick to reset rate caches' Δt window
 	void begin_tick(double uptime);

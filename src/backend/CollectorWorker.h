@@ -13,6 +13,7 @@
 
 #include "snapshots.h"
 #include "../collect/psi.h"
+#include "ProcessIdentity.h"
 
 class CollectorWorker : public QObject {
 	Q_OBJECT
@@ -20,13 +21,11 @@ class CollectorWorker : public QObject {
 public:
 	explicit CollectorWorker(QObject* parent = nullptr);
 
-	//* Process-wide instance (models invoke open-files requests on it)
-	static CollectorWorker* instance();
-
 public slots:
 	void start();   //? invoked via queued connection on the worker thread
 	void stop();
-	void gatherOpenFiles(quint64 pid);
+	void selectProcess(Proc::Identity identity, quint64 generation);
+	void gatherOpenFiles(Proc::Identity identity, quint64 generation);
 	void applyInterval(); //? poll-interval setting changed (phase 6)
 
 signals:
@@ -47,8 +46,11 @@ private:
 	//* Win-TM Performance fields: tiny per-tick reads (/proc/meminfo four keys,
 	//* /proc/sys/fs/file-nr field 1)
 	static quint64 readMeminfoKib(const std::string& key);
+	void syncDetailTarget();
 
 	QTimer m_timer;
+	Proc::Identity m_selectedIdentity;
+	quint64 m_selectionGeneration = 0;
 	bool m_psiAvailable = false;
 	QList<double> m_cpuPressureHistory, m_memPressureHistory, m_ioPressureHistory;
 	quint64 m_tickCounter = 0;
