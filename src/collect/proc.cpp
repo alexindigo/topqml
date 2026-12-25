@@ -26,7 +26,6 @@
 #include <unistd.h>
 
 #include <pwd.h>
-#include <sys/resource.h>
 
 namespace fs = std::filesystem;
 namespace rng = std::ranges;
@@ -166,10 +165,6 @@ namespace Proc {
 		}
 		const auto after = readStat(pid);
 		if (!after || after->identity != before->identity || !isLiveState(after->state)) detailed = {};
-	}
-
-	bool set_priority(pid_t pid, int priority) { //? btop_shared.cpp 97-102
-		return setpriority(PRIO_PROCESS, pid, priority) == 0;
 	}
 
 	// Read identity-scoped metadata into a candidate, never into a published row.

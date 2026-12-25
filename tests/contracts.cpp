@@ -88,6 +88,61 @@ private slots:
 		QCOMPARE(model.data(model.index(0, 0), ProcessModel::GpuPctRole).toDouble(), -1.0);
 		QVERIFY(!model.data(model.index(0, ProcessModel::GpuCol), Qt::DisplayRole).isValid());
 	}
+	void rejectedActionsKeepCapturedTargetAndPublishResults() {
+		auto& model = ProcessModel::instance();
+		ProcSnapshot snapshot;
+		ProcSnapshot::Row a, b;
+		a.pid = 41; a.startTicks = 100; a.name = "A confirmed"; a.state = 'S';
+		b.pid = 42; b.startTicks = 200; b.name = "B selected"; b.state = 'S';
+		snapshot.rows = {a, b};
+		model.update(snapshot);
+		QVERIFY(model.selectIdentity("41:100"));
+		const auto captured = model.captureSelectedTarget();
+		QVERIFY(model.selectIdentity("42:200"));
+		QVERIFY(!model.reniceIdentity("41:100", 20));
+		QCOMPARE(model.lastActionResult().value("identity").toString(), "41:100");
+		QCOMPARE(model.lastActionResult().value("name").toString(), "A confirmed");
+		QSignalSpy results(&model, &ProcessModel::lastActionResultChanged);
+		// A is removed/reused between confirmation and acceptance. No real syscall
+		// may run in this app-less fixture; rejection is entirely at the row boundary.
+		a.startTicks = 101; a.name = "replacement";
+		snapshot.rows = {a, b};
+		model.update(snapshot);
+		QVERIFY(!model.endProcess(captured.value("identity").toString(), captured.value("name").toString()));
+		QCOMPARE(results.size(), 1);
+		QCOMPARE(model.lastActionResult().value("name").toString(), "A confirmed");
+		QCOMPARE(model.lastActionResult().value("identity").toString(), "41:100");
+		QCOMPARE(model.lastActionResult().value("phase").toString(), "failed");
+		QCOMPARE(model.selectedIdentity(), "42:200");
+		snapshot.rows = {b}; model.update(snapshot);
+		QVERIFY(!model.endProcess("41:100", "A confirmed"));
+		QCOMPARE(model.lastActionResult().value("name").toString(), "A confirmed");
+		QVERIFY(!model.endProcess("41:100"));
+		QCOMPARE(model.lastActionResult().value("name").toString(), "41");
+		QVERIFY(!model.reniceIdentity("41:100", 0));
+		QVERIFY(!model.killProcess(41, 15));
+		QCOMPARE(model.lastActionResult().value("pid").toULongLong(), qulonglong(41));
+		QVERIFY(!model.renice(0, 0));
+		QVERIFY(!model.killProcess(std::numeric_limits<quint64>::max(), 15));
+		// Current live row is resolved by both numeric wrappers, then input bounds
+		// reject before handle acquisition. Result forwarding retains that row name.
+		QVERIFY(!model.killProcess(42, -1));
+		QCOMPARE(model.lastActionResult().value("identity").toString(), "42:200");
+		QCOMPARE(model.lastActionResult().value("name").toString(), "B selected");
+		QVERIFY(!model.renice(42, 20));
+		QCOMPARE(model.lastActionResult().value("identity").toString(), "42:200");
+		QVERIFY(!model.reniceIdentity("42:200", -21));
+		QCOMPARE(results.size(), 10);
+		b.state = 'Z'; snapshot.rows = {b}; model.update(snapshot);
+		QVERIFY(!model.endProcess("42:200", "B selected"));
+		QCOMPARE(results.size(), 11);
+		QVERIFY(!model.endProcess("42:200"));
+		QCOMPARE(model.lastActionResult().value("name").toString(), "B selected");
+		QCOMPARE(results.size(), 12);
+		const auto last = model.lastActionResult();
+		model.update(ProcSnapshot{});
+		QCOMPARE(model.lastActionResult(), last);
+	}
 	void selectionIdentityAndReplies() {
 		auto& model = ProcessModel::instance();
 		model.update({});

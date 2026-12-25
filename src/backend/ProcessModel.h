@@ -23,6 +23,7 @@ QT_END_NAMESPACE
 
 #include "snapshots.h"
 #include "ProcessIdentity.h"
+#include "ProcessActions.h"
 
 class ProcessModel : public QAbstractTableModel {
 	Q_OBJECT
@@ -35,6 +36,7 @@ class ProcessModel : public QAbstractTableModel {
 	// Selection tracks an incarnation; selectedPid is a compatibility/display API.
 	Q_PROPERTY(quint64 selectedPid READ selectedPid WRITE setSelectedPid NOTIFY selectedPidChanged FINAL)
 	Q_PROPERTY(QString selectedIdentity READ selectedIdentity NOTIFY selectedIdentityChanged FINAL)
+	Q_PROPERTY(QVariantMap lastActionResult READ lastActionResult NOTIFY lastActionResultChanged FINAL)
 	// Detail readout for the selected incarnation (stolen _collect_details).
 	Q_PROPERTY(bool detailValid READ detailValid NOTIFY detailChanged FINAL)
 	Q_PROPERTY(QString detailName READ detailName NOTIFY detailChanged FINAL)
@@ -111,6 +113,9 @@ public:
 	void setSelectedPid(quint64 pid);
 	Q_INVOKABLE bool selectIdentity(const QString& identity);
 	Q_INVOKABLE QVariantMap captureSelectedTarget() const;
+	QVariantMap lastActionResult() const { return m_actions.lastResult(); }
+	Q_INVOKABLE bool endProcess(const QString& identity, const QString& capturedName = {});
+	Q_INVOKABLE bool reniceIdentity(const QString& identity, int priority);
 
 	bool detailValid() const;
 	QString detailName() const { return detailValid() ? m_detail.name : QString{}; }
@@ -141,6 +146,7 @@ signals:
 	void totalsChanged();
 	void selectedPidChanged();
 	void selectedIdentityChanged();
+	void lastActionResultChanged();
 	void detailChanged();
 	void openFilesChanged();
 	void gpuColumnChanged();
@@ -149,6 +155,9 @@ private:
 	friend class CollectorContracts; // Direct-reply fixtures stamp the current request generations.
 	const ProcSnapshot::Row* liveRow(Proc::Identity identity) const;
 	void changeSelection(Proc::Identity identity);
+	ProcessActions::Target actionTarget(const QString& identity, const QString& capturedName = {}) const;
+	ProcessActions::Target actionTargetForPid(quint64 pid) const;
+	ProcessActions m_actions;
 	QList<ProcSnapshot::Row> m_rows;
 	QHash<quint64, int> m_rowByPid;
 	int m_numpids = 0;

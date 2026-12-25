@@ -79,9 +79,6 @@ namespace Proc {
 	//* Collect and sort process information from /proc
 	auto collect(bool no_update = false) -> std::vector<proc_info>&;
 
-	//* Change priority (nice) of pid, returns true on success otherwise false
-	bool set_priority(pid_t pid, int priority);
-
 	//* btop matches_filter (verbatim; substring on pid/name/cmd/user or !extended-regex)
 	auto matches_filter(const proc_info& proc, const std::string& filter) -> bool;
 	//* Same core for row-shaped data (ProcessModel proxy)

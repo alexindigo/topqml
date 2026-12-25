@@ -112,6 +112,28 @@ ListView {
   `TopConfig::getB/getS/getI` + `setB/setS/setI` API. Nothing is persisted
   — policy belongs to the consumer.
 
+### Process actions
+
+Capture `ProcessModel.captureSelectedTarget()` when opening a confirmation and
+pass its `identity` and `name` to `endProcess(identity, capturedName)` when accepted.
+The name is display-only. `endProcess` returns whether a new operation was
+accepted, not whether the process exited. Each operation lives in the backend,
+sends TERM, and escalates after 3000 ms through the same retained pidfd if still
+alive. Duplicate pending requests return false without restarting that deadline.
+
+`lastActionResult` is a notified map containing `operationId` (an opaque string),
+`identity`, `pid`, `name`, `phase`, `ok` and `message`. Phases are `accepted`,
+`signal-sent`, `exited` and `failed`; signal delivery is not proof of exit.
+Results survive panel recreation. Stale identities and kernel permission or
+unsupported-syscall failures are reported visibly, without PID-only signaling
+or privilege elevation. Numeric `killProcess` and `renice` calls resolve the
+current live model identity and use the same action service.
+
+`reniceIdentity(identity, priority)` accepts -20 through 19. It checks identity
+and liveness immediately before `setpriority`. Linux has no pidfd equivalent
+for that syscall, so a residual PID-reuse race remains between validation and
+the priority change; renice is not atomic with respect to process identity.
+
 ## Requirements
 
 Linux (collectors read `/proc` + `/sys`), Qt ≥ 6.5 (`Core`, `Qml`;

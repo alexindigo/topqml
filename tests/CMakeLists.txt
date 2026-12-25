@@ -23,3 +23,13 @@ qt_add_executable(process_identity process_identity.cpp)
 target_link_libraries(process_identity PRIVATE topqml Qt6::Test)
 add_test(NAME process_identity COMMAND process_identity)
 set_tests_properties(process_identity PROPERTIES TIMEOUT 30)
+
+qt_add_executable(process_actions process_actions.cpp)
+target_link_libraries(process_actions PRIVATE topqml Qt6::Test)
+add_test(NAME process_actions COMMAND process_actions)
+set_tests_properties(process_actions PROPERTIES TIMEOUT 30)
+
+qt_add_executable(process_actions_linux process_actions_linux.cpp)
+target_link_libraries(process_actions_linux PRIVATE topqml Qt6::Test)
+add_test(NAME process_actions_linux COMMAND process_actions_linux)
+set_tests_properties(process_actions_linux PROPERTIES TIMEOUT 40)

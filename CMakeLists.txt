@@ -54,6 +54,9 @@ set(TOPQML_SOURCES
     src/backend/GpuSensorsMonitors.cpp
     src/backend/ProcessModel.h
     src/backend/ProcessModel.cpp
+    src/backend/ProcessActions.h
+    src/backend/ProcessActions.cpp
+    src/backend/LinuxProcessSyscalls.cpp
     src/backend/ProcFilterProxyModel.h
     src/backend/ProcFilterProxyModel.cpp
 )

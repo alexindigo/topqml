@@ -7,15 +7,9 @@
 #include "TopEngine.h"
 #include "../collect/proc.h"
 
-#include <QLoggingCategory>
 #include <QQmlEngine>
 #include <algorithm>
-#include <cerrno>
-#include <cstring>
 #include <limits>
-#include <signal.h>
-
-Q_LOGGING_CATEGORY(vostopModel, "vostop.model")
 
 namespace {
 Proc::Identity rowIdentity(const ProcSnapshot::Row& row) {
@@ -25,7 +19,8 @@ Proc::Identity rowIdentity(const ProcSnapshot::Row& row) {
 }
 
 ProcessModel::ProcessModel(QObject* parent)
-	: QAbstractTableModel(parent) {
+	: QAbstractTableModel(parent), m_actions(this) {
+	connect(&m_actions, &ProcessActions::resultChanged, this, &ProcessModel::lastActionResultChanged);
 	TopEngine::ensureStarted();
 }
 
@@ -286,16 +281,35 @@ void ProcessModel::openFilesUpdated(const OpenFilesSnapshot& openFiles) {
 	emit openFilesChanged();
 }
 
+ProcessActions::Target ProcessModel::actionTarget(const QString& token, const QString& capturedName) const {
+	const auto identity = Proc::parseIdentity(token.toStdString());
+	const int index = identity ? m_rowByPid.value(identity->pid, -1) : -1;
+	const auto* row = index >= 0 && rowIdentity(m_rows.at(index)) == *identity ? &m_rows.at(index) : nullptr;
+	return {token, identity ? quint64(identity->pid) : 0,
+		!capturedName.isEmpty() ? capturedName : (row ? row->name : QString{}),
+		row && Proc::isLiveState(row->state)};
+}
+
+ProcessActions::Target ProcessModel::actionTargetForPid(quint64 pid) const {
+	const int row = m_rowByPid.value(pid, -1);
+	if (row < 0) return {{}, pid, QString::number(pid), false};
+	return actionTarget(QString::fromStdString(Proc::identityToken(rowIdentity(m_rows.at(row)))));
+}
+
+bool ProcessModel::endProcess(const QString& identity, const QString& capturedName) {
+	return m_actions.beginEnd(actionTarget(identity, capturedName));
+}
+
+bool ProcessModel::reniceIdentity(const QString& identity, int priority) {
+	return m_actions.renice(actionTarget(identity), priority);
+}
+
 bool ProcessModel::killProcess(quint64 pid, int signal) {
-	//? Own-user processes only (plan.md §9 Q1): EPERM surfaces as false → UI keeps scope honest
-	const int rc = ::kill(static_cast<pid_t>(pid), signal);
-	if (rc != 0)
-		qCWarning(vostopModel) << "kill(" << pid << "," << signal << ") failed:" << strerror(errno);
-	return rc == 0;
+	return m_actions.sendSignal(actionTargetForPid(pid), signal);
 }
 
 bool ProcessModel::renice(quint64 pid, int priority) {
-	return Proc::set_priority(static_cast<pid_t>(pid), priority);
+	return m_actions.renice(actionTargetForPid(pid), priority);
 }
 
 void ProcessModel::requestOpenFiles(quint64 pid) {
