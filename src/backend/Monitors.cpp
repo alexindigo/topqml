@@ -44,11 +44,12 @@ void CpuMonitor::update(const CpuSnapshot& snapshot) {
 		m_handles = snapshot.handles;
 		emit handlesChanged();
 	}
-	if (changed(m_perCore, snapshot.perCore) or changed(m_coreHistories.size(), snapshot.coreHistories.size())) {
+	QVariantList coreHistories;
+	for (const auto& ring : snapshot.coreHistories)
+		coreHistories.append(QVariant::fromValue(ring));
+	if (changed(m_perCore, snapshot.perCore) or changed(m_coreHistories, coreHistories)) {
 		m_perCore = snapshot.perCore;
-		m_coreHistories.clear();
-		for (const auto& ring : snapshot.coreHistories)
-			m_coreHistories.append(QVariant::fromValue(ring));
+		m_coreHistories = coreHistories;
 		emit perCoreChanged();
 	}
 	if (changed(m_freqText, snapshot.freqText)) {
@@ -71,6 +72,7 @@ void CpuMonitor::update(const CpuSnapshot& snapshot) {
 		emit uptimeChanged();
 	}
 	if (changed(m_pressure.valid, snapshot.pressure.valid)
+		or changed(m_pressure.hasFull, snapshot.pressure.hasFull)
 		or changed(m_pressure.some[0], snapshot.pressure.some[0])
 		or changed(m_pressure.some[1], snapshot.pressure.some[1])
 		or changed(m_pressure.some[2], snapshot.pressure.some[2])
@@ -144,6 +146,7 @@ void MemMonitor::update(const MemSnapshot& snapshot) {
 		emit historyChanged();
 	}
 	if (changed(m_pressure.valid, snapshot.pressure.valid)
+		or changed(m_pressure.hasFull, snapshot.pressure.hasFull)
 		or changed(m_pressure.some[0], snapshot.pressure.some[0])
 		or changed(m_pressure.some[1], snapshot.pressure.some[1])
 		or changed(m_pressure.some[2], snapshot.pressure.some[2])

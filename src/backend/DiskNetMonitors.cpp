@@ -55,6 +55,8 @@ void DiskMonitor::update(const DiskSnapshot& snapshot) {
 	}
 
 	if (m_ioPressure.valid != snapshot.ioPressureValid
+		or m_ioPressure.hasFull != snapshot.ioPressureHasFull
+		or m_ioPressureHistory != snapshot.ioPressureHistory
 		or m_ioPressure.some[0] != snapshot.ioPressureSome[0]
 		or m_ioPressure.some[1] != snapshot.ioPressureSome[1]
 		or m_ioPressure.some[2] != snapshot.ioPressureSome[2]

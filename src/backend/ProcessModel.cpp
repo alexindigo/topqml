@@ -63,6 +63,7 @@ QVariant ProcessModel::data(const QModelIndex& index, int role) const {
 		case IoWriteRateRole: return r.ioWriteRate;
 		case IoKnownRole: return r.ioKnown;
 		case CategoryRole: return r.category;
+		case GpuPctRole: return r.gpuPct;
 		}
 		return {};
 	}
@@ -113,6 +114,7 @@ QHash<int, QByteArray> ProcessModel::roleNames() const {
 		{IoWriteRateRole, "ioWriteRate"},
 		{IoKnownRole, "ioKnown"},
 		{CategoryRole, "category"},
+		{GpuPctRole, "gpuPct"},
 	};
 }
 

@@ -50,6 +50,7 @@ private:
 
 	QTimer m_timer;
 	bool m_psiAvailable = false;
+	QList<double> m_cpuPressureHistory, m_memPressureHistory, m_ioPressureHistory;
 	quint64 m_tickCounter = 0;
 	quint64 m_commitPeak = 0; //? Win-TM: running max of Committed_AS (resets on restart)
 	//? Phase-6 perf gate: rolling averages (ms) for the phase doc's overhead record

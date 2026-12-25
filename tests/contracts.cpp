@@ -2,12 +2,72 @@
 #include <limits>
 #include "TopConfig.h"
 #include "ConfigValues.h"
+#include "collect/SampleHistory.h"
+#include "Monitors.h"
+#include "DiskNetMonitors.h"
+#include "ProcessModel.h"
 
 class CollectorContracts : public QObject {
 	Q_OBJECT
 private slots:
 	void initTestCase() {
 		QVERIFY(QCoreApplication::instance() == nullptr);
+	}
+	void pressureRing() {
+		QList<double> ring;
+		for (int i = 0; i < VostopHistoryDepth + 2; ++i) appendPressureSample(ring, true, i);
+		QCOMPARE(ring.size(), VostopHistoryDepth);
+		QCOMPARE(ring.first(), 2.0);
+		QCOMPARE(ring.last(), double(VostopHistoryDepth + 1));
+		for (int i = 0; i < ring.size(); ++i) QCOMPARE(ring.at(i), double(i + 2));
+		appendPressureSample(ring, false, 99);
+		QVERIFY(ring.isEmpty());
+		appendPressureSample(ring, true, 7);
+		QCOMPARE(ring, QList<double>{7});
+	}
+	void monitorPublications() {
+		auto& cpu = CpuMonitor::instance();
+		auto& mem = MemMonitor::instance();
+		auto& disk = DiskMonitor::instance();
+		CpuSnapshot c; MemSnapshot m; DiskSnapshot d;
+		c.perCore = {10}; c.coreHistories = {{5, 10}};
+		cpu.update(c);
+		QSignalSpy cores(&cpu, &CpuMonitor::perCoreChanged);
+		c.coreHistories = {{8, 10}};
+		cpu.update(c);
+		QCOMPARE(cores.size(), 1);
+		QCOMPARE(cpu.coreHistories().first().value<QList<double>>(), QList<double>({8, 10}));
+		QSignalSpy cp(&cpu, &CpuMonitor::pressureChanged);
+		QSignalSpy mp(&mem, &MemMonitor::pressureChanged);
+		QSignalSpy dp(&disk, &DiskMonitor::ioPressureChanged);
+		for (int step = 0; step < 4; ++step) {
+			if (step == 0) c.pressure.valid = m.pressure.valid = d.ioPressureValid = true;
+			if (step == 1) c.pressureHistory = m.pressureHistory = d.ioPressureHistory = {0, 0};
+			if (step == 2) c.pressure.hasFull = m.pressure.hasFull = d.ioPressureHasFull = true;
+			if (step == 3) c.pressure.valid = m.pressure.valid = d.ioPressureValid = false;
+			cpu.update(c); mem.update(m); disk.update(d);
+			QCOMPARE(cp.size(), step + 1); QCOMPARE(mp.size(), step + 1); QCOMPARE(dp.size(), step + 1);
+		}
+		QCOMPARE(cpu.pressureHistory(), c.pressureHistory);
+		QCOMPARE(mem.pressureHistory(), m.pressureHistory);
+		QCOMPARE(disk.ioPressureHistory(), d.ioPressureHistory);
+		cpu.update(c); mem.update(m); disk.update(d);
+		QCOMPARE(cp.size(), 4); QCOMPARE(mp.size(), 4); QCOMPARE(dp.size(), 4);
+	}
+	void gpuRole() {
+		auto& model = ProcessModel::instance();
+		ProcSnapshot s; ProcSnapshot::Row row;
+		row.pid = 42; row.gpuPct = 37.5; s.rows.append(row);
+		model.update(s);
+		QCOMPARE(model.roleNames().value(ProcessModel::GpuPctRole), QByteArray("gpuPct"));
+		QCOMPARE(model.data(model.index(0, 0), ProcessModel::GpuPctRole).toDouble(), 37.5);
+		QSignalSpy changes(&model, &QAbstractItemModel::dataChanged);
+		s.rows[0].gpuPct = -1;
+		row.pid = 43; s.rows.append(row); // keep GPU column visible
+		model.update(s);
+		QCOMPARE(changes.size(), 1);
+		QCOMPARE(model.data(model.index(0, 0), ProcessModel::GpuPctRole).toDouble(), -1.0);
+		QVERIFY(!model.data(model.index(0, ProcessModel::GpuCol), Qt::DisplayRole).isValid());
 	}
 	void intervals_data() {
 		QTest::addColumn<QVariant>("input"); QTest::addColumn<int>("expected");

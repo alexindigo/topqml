@@ -9,6 +9,7 @@
 #include "../collect/gpu_sensors.h"
 #include "../collect/gpu_procs.h"
 #include "TopConfig.h"
+#include "../collect/SampleHistory.h"
 
 #include <QElapsedTimer>
 #include <QLoggingCategory>
@@ -145,6 +146,9 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 		}
 	} catch (const std::exception& e) {
 		qCWarning(vostopWorker) << "collect tick failed:" << e.what();
+		m_cpuPressureHistory.clear();
+		m_memPressureHistory.clear();
+		m_ioPressureHistory.clear();
 		return;
 	}
 
@@ -155,17 +159,18 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 			cs.pressure.valid = true;
 			for (int i = 0; i < 3; ++i) { cs.pressure.some[i] = p.some[i]; cs.pressure.full[i] = p.full[i]; }
 			cs.pressure.hasFull = p.hasFull;
-			cs.pressureHistory.append(p.some[0]);
-			if (cs.pressureHistory.size() > VostopHistoryDepth) cs.pressureHistory.removeFirst();
 		}
 		if (Psi::read("memory", p)) {
 			ms.pressure.valid = true;
 			for (int i = 0; i < 3; ++i) { ms.pressure.some[i] = p.some[i]; ms.pressure.full[i] = p.full[i]; }
 			ms.pressure.hasFull = p.hasFull;
-			ms.pressureHistory.append(p.some[0]);
-			if (ms.pressureHistory.size() > VostopHistoryDepth) ms.pressureHistory.removeFirst();
 		}
 	}
+
+	appendPressureSample(m_cpuPressureHistory, cs.pressure.valid, cs.pressure.some[0]);
+	appendPressureSample(m_memPressureHistory, ms.pressure.valid, ms.pressure.some[0]);
+	cs.pressureHistory = m_cpuPressureHistory;
+	ms.pressureHistory = m_memPressureHistory;
 
 	//? Stolen proc scan (same worker tick, plan: "same worker thread, same snapshot pattern")
 	ProcSnapshot ps;
@@ -273,10 +278,11 @@ void CollectorWorker::tick() { //? tick counter for slow cadences (fdinfo walk e
 			ds.ioPressureValid = true;
 			for (int i = 0; i < 3; ++i) { ds.ioPressureSome[i] = p.some[i]; ds.ioPressureFull[i] = p.full[i]; }
 			ds.ioPressureHasFull = p.hasFull;
-			ds.ioPressureHistory.append(p.some[0]);
-			if (ds.ioPressureHistory.size() > VostopHistoryDepth) ds.ioPressureHistory.removeFirst();
 		}
 	}
+
+	appendPressureSample(m_ioPressureHistory, ds.ioPressureValid, ds.ioPressureSome[0]);
+	ds.ioPressureHistory = m_ioPressureHistory;
 
 	NetSnapshot ns;
 	try {
