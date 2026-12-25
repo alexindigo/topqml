@@ -5,6 +5,7 @@
  * vendor-neutral across i915/xe/amdgpu/msm; NVML per-pid fallback for NVIDIA.
  */
 #include "gpu_procs.h"
+#include "NvmlProcessApi.h"
 #include "ProcStat.h"
 
 #include "cpu_mem.h"
@@ -83,10 +84,8 @@ namespace {
 		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
 
-	using Identities = QHash<quint64, quint64>; // live PID -> start ticks
-
-	Identities liveIdentities() {
-		Identities identities;
+	NvmlProcessApi::Identities liveIdentities() {
+		NvmlProcessApi::Identities identities;
 		std::error_code ec;
 		for (const auto& entry : fs::directory_iterator(Shared::procPath, ec)) {
 			const auto pid = Proc::parsePid(entry.path().filename().string());
@@ -98,7 +97,7 @@ namespace {
 		return identities;
 	}
 
-	void pruneCache(const Identities& identities) {
+	void pruneCache(const NvmlProcessApi::Identities& identities) {
 		for (auto it = pid_cache.begin(); it != pid_cache.end();) {
 			const auto current = identities.constFind(it->first);
 			if (current == identities.cend() || current.value() != it->second.startTicks)
@@ -260,47 +259,33 @@ QStringList drmDrivers() {
 }
 
 QHash<quint64, ProcGpu> nvmlPerPid() {
-	//? NVML per-pid fallback (original vostop code): use nvmlDeviceGetProcessUtilization
-	//? / GetComputeRunningProcesses via the already-loaded QLibrary. Resolved lazily.
+	using namespace NvmlProcessApi;
 	QHash<quint64, ProcGpu> out;
-	if (not Gpu::Nvml::device_count) return out;
-
-	typedef int nvmlReturn_t;
-	struct nvmlProcessUtilizationSample_t { unsigned int pid; unsigned long long timeStamp; unsigned long long smUtil; unsigned long long memUtil; unsigned long long encUtil; unsigned long long decUtil; };
-	struct nvmlProcessInfo_t { unsigned int pid; unsigned long long usedGpuMemory; };
-
-	static auto nvmlGetProcUtil = reinterpret_cast<nvmlReturn_t(*)(void*, nvmlProcessUtilizationSample_t*, unsigned int, unsigned int*)>(
-		Gpu::Nvml::nvml_lib.resolve("nvmlDeviceGetProcessUtilization"));
-	static auto nvmlGetComputeProcs = reinterpret_cast<nvmlReturn_t(*)(void*, nvmlProcessInfo_t*, unsigned int*)>(
-		Gpu::Nvml::nvml_lib.resolve("nvmlDeviceGetComputeRunningProcesses_v3"));
-	if (not nvmlGetProcUtil) return out;
-
-	for (unsigned int i = 0; i < Gpu::Nvml::device_count; ++i) {
-		nvmlProcessUtilizationSample_t samples[128];
-		unsigned int count = 128;
-		if (nvmlGetProcUtil(Gpu::Nvml::devices[i], samples, count, &count) == 0) {
-			for (unsigned int s = 0; s < count; ++s) {
-				ProcGpu g;
-				g.busyPct = static_cast<double>(samples[s].smUtil);
-				g.valid = true;
-				out.insert(samples[s].pid, g);
-			}
-		}
-		if (nvmlGetComputeProcs) {
-			nvmlProcessInfo_t infos[128];
-			unsigned int n = 128;
-			if (nvmlGetComputeProcs(Gpu::Nvml::devices[i], infos, &n) == 0) {
-				for (unsigned int s = 0; s < n; ++s) {
-					auto& g = out[infos[s].pid];
-					g.memBytes = infos[s].usedGpuMemory;
-					g.valid = true;
-				}
-			}
-		}
+	static QHash<Device, DeviceState> states;
+	if (not Gpu::Nvml::device_count) {
+		states.clear();
+		return out;
 	}
-	const auto identities = liveIdentities();
-	for (auto it = out.begin(); it != out.end(); ++it)
-		it->startTicks = identities.value(it.key());
+
+	const auto getUtilization = reinterpret_cast<GetUtilization>(
+		Gpu::Nvml::nvml_lib.resolve("nvmlDeviceGetProcessUtilization"));
+	const auto getCompute = reinterpret_cast<GetComputeProcesses>(
+		Gpu::Nvml::nvml_lib.resolve("nvmlDeviceGetComputeRunningProcesses_v3"));
+	for (const auto device : Gpu::Nvml::devices) {
+		if (!device) continue;
+		auto& state = states[device];
+		const auto before = liveIdentities();
+		const auto utilization = readUtilization(getUtilization, device, state.lastSeenTimestamp);
+		const auto compute = readCompute(getCompute, device);
+		const auto after = liveIdentities();
+		if (!utilization.success())
+			qCDebug(vostopCollect) << "NVML process utilization" << device
+				<< "status" << static_cast<int>(utilization.status) << "error" << utilization.error;
+		if (!compute.success())
+			qCDebug(vostopCollect) << "NVML compute processes" << device
+				<< "status" << static_cast<int>(compute.status) << "error" << compute.error;
+		mergeIdentitySamples(out, before, after, utilization, compute, state);
+	}
 	return out;
 }
 

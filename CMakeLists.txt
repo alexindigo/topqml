@@ -36,6 +36,8 @@ set(TOPQML_SOURCES
     src/collect/gpu_sensors.cpp
     src/collect/gpu_procs.h
     src/collect/gpu_procs.cpp
+    src/collect/NvmlProcessApi.h
+    src/collect/NvmlProcessApi.cpp
     src/backend/snapshots.h
     src/backend/TopConfig.h
     src/backend/TopConfig.cpp

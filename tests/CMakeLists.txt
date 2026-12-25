@@ -14,6 +14,11 @@ target_link_libraries(collector_engine PRIVATE Qt6::Core Qt6::Qml Qt6::Test)
 add_test(NAME collector_engine COMMAND collector_engine)
 set_tests_properties(collector_engine PROPERTIES TIMEOUT 30)
 
+qt_add_executable(nvml_process_api nvml_process_api.cpp)
+target_link_libraries(nvml_process_api PRIVATE topqml Qt6::Test)
+add_test(NAME nvml_process_api COMMAND nvml_process_api)
+set_tests_properties(nvml_process_api PROPERTIES TIMEOUT 30)
+
 qt_add_executable(process_identity process_identity.cpp)
 target_link_libraries(process_identity PRIVATE topqml Qt6::Test)
 add_test(NAME process_identity COMMAND process_identity)
