@@ -196,6 +196,18 @@ private slots:
 			"42:18446744073709551616", "42:-1", "42:+1", "42:1x", "42:1:2", " 42:1", "42:1 "})
 			QVERIFY(!Proc::parseIdentity(token));
 	}
+	void statReadFailureAfterOpen() {
+		// A directory opens for reading on Linux but the read fails, just
+		// as an already open proc file can fail when its task disappears.
+		QVERIFY(QDir().mkpath(m_root.path() + "/42/stat"));
+		int error = 0;
+		QVERIFY(!Proc::readStatAt(Shared::procPath, 42, &error));
+		QCOMPARE(error, EISDIR);
+		const auto result = Proc::open_files({42, 1});
+		QVERIFY(!result.valid);
+		QVERIFY(result.files.empty());
+		QVERIFY(!result.error.empty());
+	}
 	void openFilesIdentityAndErrors() {
 		const auto processPath = m_root.path() + "/42";
 		QVERIFY(writeProcFixture(processPath + "/stat", statFixture(0)));

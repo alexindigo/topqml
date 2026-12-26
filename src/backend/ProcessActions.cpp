@@ -101,6 +101,8 @@ bool ProcessActions::beginEnd(Target target) {
 	const auto id = operation->id;
 	operation->timer.setParent(this);
 	operation->timer.setSingleShot(true);
+	// A coarse timer may fire early, shortening the promised TERM grace period.
+	operation->timer.setTimerType(Qt::PreciseTimer);
 	operation->timer.setInterval(3000);
 	connect(&operation->timer, &QTimer::timeout, this, [this, id] { expire(id); });
 	operation->notifier = std::make_unique<QSocketNotifier>(operation->fd, QSocketNotifier::Read, this);

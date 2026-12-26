@@ -5,7 +5,6 @@
 #include <charconv>
 #include <cerrno>
 #include <fstream>
-#include <iterator>
 #include <limits>
 #include <sstream>
 
@@ -102,13 +101,20 @@ std::optional<ProcStat> readStatAt(const std::filesystem::path& root, size_t pid
 		if (error) *error = openError ? openError : EIO;
 		return std::nullopt;
 	}
-	errno = 0;
-	const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-	const int readError = errno;
-	if (file.bad()) {
-		if (error) *error = readError ? readError : EIO;
-		return std::nullopt;
-	}
+	// The task can disappear after open. Read through the stream so that
+	// filebuf errors set badbit instead of escaping the collector callback.
+	std::string text;
+	std::array<char, 1024> chunk;
+	do {
+		errno = 0;
+		file.read(chunk.data(), chunk.size());
+		const int readError = errno;
+		if (file.bad() || (file.fail() && !file.eof())) {
+			if (error) *error = readError ? readError : EIO;
+			return std::nullopt;
+		}
+		text.append(chunk.data(), file.gcount());
+	} while (!file.eof());
 	auto result = parseStat(text);
 	if (!result || result->identity.pid != static_cast<pid_t>(pid)) {
 		if (error) *error = EINVAL;

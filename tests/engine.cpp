@@ -41,14 +41,20 @@ private slots:
 		auto* worker = engine().worker;
 		// Finish startup before observing ordered ticks; explicit ticks avoid timing races.
 		QMetaObject::invokeMethod(worker, &CollectorWorker::stop, Qt::BlockingQueuedConnection);
-		QSignalSpy rawReplies(worker, &CollectorWorker::openFilesUpdated);
-		QSignalSpy rawDetails(worker, &CollectorWorker::procDetailUpdated);
+		// Both delivery and inspection of these lists belong to the test thread.
+		QList<OpenFilesSnapshot> rawReplies;
+		QList<ProcDetailSnapshot> rawDetails;
 		QStringList order;
 		QObject observer;
+		QObject::connect(worker, &CollectorWorker::openFilesUpdated, &observer,
+			[&rawReplies](const OpenFilesSnapshot& reply) { rawReplies.append(reply); }, Qt::QueuedConnection);
 		const auto processConnection = QObject::connect(worker, &CollectorWorker::procUpdated, &observer,
-			[&order](const ProcSnapshot&) { order.append("process"); });
+			[&order](const ProcSnapshot&) { order.append("process"); }, Qt::QueuedConnection);
 		const auto detailConnection = QObject::connect(worker, &CollectorWorker::procDetailUpdated, &observer,
-			[&order](const ProcDetailSnapshot&) { order.append("detail"); });
+			[&order, &rawDetails](const ProcDetailSnapshot& detail) {
+				rawDetails.append(detail);
+				order.append("detail");
+			}, Qt::QueuedConnection);
 		const auto connection = QObject::connect(worker, &CollectorWorker::openFilesUpdated,
 			&observer, [workerReply, worker](const OpenFilesSnapshot&) {
 				*workerReply = QThread::currentThread() == worker->thread()
@@ -57,19 +63,19 @@ private slots:
 		QTRY_COMPARE(rawReplies.size(), 1);
 		QVERIFY(config->pauseProcList());
 		QVERIFY(model.totalProcs() > 0);
-		const auto early = qvariant_cast<OpenFilesSnapshot>(rawReplies.at(0).at(0));
+		const auto early = rawReplies.first();
 		QCOMPARE(early.pid, pid); QCOMPARE(early.startTicks, quint64(identity.startTicks)); QCOMPARE(early.generation, quint64(51));
 		QVERIFY(early.valid); QVERIFY(early.error.isEmpty()); QVERIFY(early.files.contains(fixture.fileName()));
-		QVERIFY(workerReply->load());
+		QTRY_VERIFY(workerReply->load());
 		queueTick();
-		QTRY_VERIFY(!rawDetails.isEmpty() && qvariant_cast<ProcDetailSnapshot>(rawDetails.last().at(0)).generation == 50);
-		const auto selectedDetail = qvariant_cast<ProcDetailSnapshot>(rawDetails.last().at(0));
+		QTRY_VERIFY(!rawDetails.isEmpty() && rawDetails.last().generation == 50);
+		const auto selectedDetail = rawDetails.last();
 		QVERIFY(selectedDetail.valid); QCOMPARE(selectedDetail.pid, pid); QCOMPARE(selectedDetail.startTicks, quint64(identity.startTicks));
 		QTRY_VERIFY(!order.isEmpty() && order.last() == "detail");
 		for (int i = 0; i < order.size(); ++i) QCOMPARE(order.at(i), i % 2 == 0 ? QString("process") : QString("detail"));
 		model.requestOpenFiles(pid); // PID wrapper resolves a live row even without selection.
 		QTRY_COMPARE(rawReplies.size(), 2);
-		QCOMPARE(qvariant_cast<OpenFilesSnapshot>(rawReplies.last().at(0)).startTicks, quint64(identity.startTicks));
+		QCOMPARE(rawReplies.last().startTicks, quint64(identity.startTicks));
 		QVERIFY(model.selectedIdentity().isEmpty()); QVERIFY(model.openFiles().isEmpty());
 		model.setSelectedPid(pid);
 		QCOMPARE(model.selectedIdentity(), QString::fromStdString(Proc::identityToken(identity)));
@@ -84,14 +90,14 @@ private slots:
 		const auto count = rawReplies.size();
 		TopEngine::requestOpenFiles({identity.pid, identity.startTicks + 1}, 90);
 		QTRY_COMPARE(rawReplies.size(), count + 1);
-		const auto stale = qvariant_cast<OpenFilesSnapshot>(rawReplies.last().at(0));
+		const auto stale = rawReplies.last();
 		QVERIFY(!stale.valid); QVERIFY(stale.files.isEmpty()); QVERIFY(!stale.error.isEmpty());
 		QCOMPARE(stale.generation, quint64(90));
 		QVERIFY(model.openFiles().contains(fixture.fileName())); // mismatched reply cannot clear current files
 		TopEngine::selectProcess({identity.pid, identity.startTicks + 1}, 91);
 		queueTick();
-		QTRY_VERIFY(qvariant_cast<ProcDetailSnapshot>(rawDetails.last().at(0)).generation == 91);
-		QVERIFY(!qvariant_cast<ProcDetailSnapshot>(rawDetails.last().at(0)).valid);
+		QTRY_COMPARE(rawDetails.last().generation, quint64(91));
+		QVERIFY(!rawDetails.last().valid);
 		QVERIFY(model.detailValid()); // stale selection reply is ignored, too
 		model.setSelectedPid(0);
 		QObject::disconnect(connection);
@@ -112,7 +118,10 @@ private slots:
 		ProcSnapshot represented; ProcSnapshot::Row row;
 		row.pid = 42; row.startTicks = 10; row.state = 'S'; row.name = "retained on error";
 		represented.rows = {row}; model.update(represented);
-		QSignalSpy snapshots(worker, &CollectorWorker::procUpdated);
+		QList<ProcSnapshot> snapshots;
+		QObject observer;
+		QObject::connect(worker, &CollectorWorker::procUpdated, &observer,
+			[&snapshots](const ProcSnapshot& snapshot) { snapshots.append(snapshot); }, Qt::QueuedConnection);
 		const auto collectAt = [worker](const QString& root) {
 			QMetaObject::invokeMethod(worker, [worker, root] {
 				const auto previous = Shared::procPath;
@@ -124,7 +133,7 @@ private slots:
 		// CPU/memory succeed; absent uptime fails specifically inside Proc::collect.
 		collectAt(fixture.path());
 		QTRY_COMPARE(snapshots.size(), 1);
-		const auto failed = qvariant_cast<ProcSnapshot>(snapshots.at(0).at(0));
+		const auto failed = snapshots.first();
 		QVERIFY(!failed.valid); QVERIFY(failed.error.contains("uptime", Qt::CaseInsensitive));
 		// Drain the queued model update before checking retention.
 		QCoreApplication::sendPostedEvents(&model, QEvent::MetaCall);
@@ -134,7 +143,7 @@ private slots:
 		QVERIFY(uptime.write("1000.0 0.0\n") > 0); uptime.close();
 		collectAt(fixture.path());
 		QTRY_COMPARE(snapshots.size(), 2);
-		const auto empty = qvariant_cast<ProcSnapshot>(snapshots.at(1).at(0));
+		const auto empty = snapshots.at(1);
 		QVERIFY(empty.valid); QVERIFY(empty.error.isEmpty()); QVERIFY(empty.rows.isEmpty());
 		QTRY_COMPARE(model.rowCount(), 0);
 	}

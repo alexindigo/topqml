@@ -222,6 +222,7 @@ private slots:
 		const auto timers = f.actions.findChildren<QTimer*>();
 		QCOMPARE(timers.size(), 1);
 		QCOMPARE(timers.first()->interval(), 3000);
+		QCOMPARE(timers.first()->timerType(), Qt::PreciseTimer);
 		QVERIFY(timers.first()->isSingleShot());
 		const auto timerId = timers.first()->timerId();
 		auto duplicate = target(41, 100, "later name"); duplicate.represented = false;
