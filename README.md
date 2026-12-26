@@ -19,7 +19,7 @@ Text { text: "CPU " + CpuMonitor.usage + "%" }
 
 ## QML API
 
-Singletons: `CpuMonitor`, `MemMonitor`, `DiskMonitor`, `NetMonitor`,
+Singletons: `CpuMonitor`, `MemMonitor`, `DiskMonitor`, `NetIfacesModel`,
 `GpuMonitor`, `SensorsMonitor`, `ProcessModel`, `TopConfig`.
 Instantiable: `ProcFilterProxyModel`.
 
@@ -44,8 +44,8 @@ Rectangle {
             font.pixelSize: 12
         }
 
-        Canvas {                          // 60-sample sparkline off
-            id: spark                     // CpuMonitor.history
+        Canvas {
+            id: spark
             width: 60; height: 16
             anchors.verticalCenter: parent.verticalCenter
             property var pts: CpuMonitor.history
@@ -79,14 +79,16 @@ Rectangle {
 
 ```qml
 import QtQuick
-import QtQuick.Controls
 import Top
 
-Component.onCompleted: TopConfig.pollIntervalMs = 2000   // bar doesn't need 1 Hz
-
 ListView {
+    Component.onCompleted: TopConfig.pollIntervalMs = 2000
     model: ProcFilterProxyModel { sourceModel: ProcessModel; filter: "qs" }
-    delegate: Text { text: model.name + "  " + model.cpuPct + "%" }
+    delegate: Text {
+        required property string name
+        required property double cpuPct
+        text: name + "  " + cpuPct + "%"
+    }
 }
 ```
 
@@ -98,11 +100,16 @@ ListView {
   `swapUsed`, `hasSwap`, commit/kernel stats, `history`, `swapHistory`,
   pressure set
 - `DiskMonitor`: `mounts` (QVariantList), io pressure set
-- `NetMonitor`: `iface` (writable, in-memory only), link speed, rates
+- `NetIfacesModel`: one row per interface, ordered by total traffic.
+  Roles: `name`, `ipv4`, `ipv6`, `connected`, `linkSpeed`, `downSpeed`,
+  `upSpeed`, `downTotal`, `upTotal`, `downHistory`, `upHistory`.
 - `ProcessModel`: table model — roles `pid`, `name`, `cmd`, `cpuPct`,
   `memBytes`, `user`, `threads`, `state`, `ppid`, `ioReadRate`,
-  `ioWriteRate`, `ioKnown`, `category`; `Q_INVOKABLE` `killProcess(pid,
-  signal)`, `renice(pid, priority)`, `requestOpenFiles(pid)`
+  `ioWriteRate`, `ioKnown`, `category`, `gpuPct`, `identity`.
+  Use `selectIdentity(identity)` to select a row. `openFilesValid` and
+  `openFilesError` distinguish an empty file list from a failed request.
+  Compatibility methods: `killProcess(pid, signal)`, `renice(pid, priority)`,
+  `requestOpenFiles(pid)`.
 - `ProcFilterProxyModel`: `filter` (writable string), `sortBy(column,
   descending)`
 - `TopConfig`: typed properties for the consumer-facing subset
@@ -136,8 +143,9 @@ the priority change; renice is not atomic with respect to process identity.
 
 ## Requirements
 
-Linux (collectors read `/proc` + `/sys`), Qt ≥ 6.5 (`Core`, `Qml`;
-`Quick` for the example app), CMake ≥ 3.16, a C++20 compiler.
+Linux (collectors read `/proc` and `/sys`), Qt 6.9 or newer (`Core`, `Qml`),
+CMake 3.16 or newer and a C++20 compiler. The example uses Qt Quick and
+Quick Controls. Tests need Qt Test, and the smoke test uses the QML runner.
 
 ## Build
 
@@ -152,8 +160,9 @@ cmake --build build
 cmake --install build --prefix /usr
 ```
 
-The module installs to `<prefix>/lib/qt6/qml/Top` — after install,
-`import Top` works with no environment variables.
+The module installs to `<prefix>/<libdir>/qt6/qml/Top`. For a private
+prefix, add `<prefix>/<libdir>/qt6/qml` to `QML_IMPORT_PATH` and
+`<prefix>/<libdir>` to `LD_LIBRARY_PATH`.
 
 ## Example app
 

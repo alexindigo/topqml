@@ -10,7 +10,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Qml)
+# The collectors pass std::string to the string-like QString::arg overload.
+set(TOPQML_MIN_QT_VERSION 6.9)
+find_package(Qt6 ${TOPQML_MIN_QT_VERSION} REQUIRED COMPONENTS Core Qml)
 qt_policy(SET QTP0001 NEW)
 qt_policy(SET QTP0004 NEW)
 
