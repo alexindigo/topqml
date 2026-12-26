@@ -28,6 +28,11 @@ private slots:
 		const auto stat = Proc::parseStat(ownStat.readAll().toStdString()); QVERIFY(stat);
 		ownStat.close();
 		const auto identity = stat->identity;
+		// A saved Pause is already in effect when the engine starts. It
+		// freezes membership after the first scan, not an empty startup list.
+		auto* config = TopConfig::instance();
+		const auto restorePause = qScopeGuard([config] { config->set_pauseProcList(false); });
+		config->set_pauseProcList(true);
 		// Requests queued before engine wiring must reach the one real worker.
 		TopEngine::selectProcess(identity, 50);
 		TopEngine::requestOpenFiles(identity, 51);
@@ -50,6 +55,8 @@ private slots:
 					&& QThread::currentThread() != QCoreApplication::instance()->thread();
 			}, Qt::DirectConnection);
 		QTRY_COMPARE(rawReplies.size(), 1);
+		QVERIFY(config->pauseProcList());
+		QVERIFY(model.totalProcs() > 0);
 		const auto early = qvariant_cast<OpenFilesSnapshot>(rawReplies.at(0).at(0));
 		QCOMPARE(early.pid, pid); QCOMPARE(early.startTicks, quint64(identity.startTicks)); QCOMPARE(early.generation, quint64(51));
 		QVERIFY(early.valid); QVERIFY(early.error.isEmpty()); QVERIFY(early.files.contains(fixture.fileName()));

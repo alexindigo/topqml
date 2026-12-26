@@ -244,7 +244,9 @@ namespace Proc {
 		auto should_filter_kernel = TopConfig::getB("proc_filter_kernel");
 		auto show_detailed = detailed_pid.load() != 0;
 		const size_t v_detailed_pid = detailed_pid.load();
-		const auto pause_proc_list = TopConfig::getB("pause_proc_list");
+		// A saved Pause freezes the first complete scan, even if that scan is empty.
+		static bool hasProcessSnapshot = false;
+		const bool pause_proc_list = hasProcessSnapshot && TopConfig::getB("pause_proc_list");
 		bool should_filter = current_filter != filter;
 		if (should_filter) current_filter = filter;
 		bool sorted_change = (sorting != current_sort or reverse != current_rev or should_filter);
@@ -401,6 +403,7 @@ namespace Proc {
 			else detailed = {};
 
 			old_cputimes = cputimes;
+			hasProcessSnapshot = true;
 		}
 		//* ---------------------------------------------Collection done-----------------------------------------------
 
