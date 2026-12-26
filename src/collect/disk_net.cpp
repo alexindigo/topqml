@@ -79,7 +79,6 @@ namespace Disk {
 	vector<string> last_found;
 	std::unordered_map<string, disk_info> disks;
 	vector<string> disks_order;
-	double old_uptime = 0.0;
 
 	namespace {
 		vector<string> ignore_list;
@@ -140,84 +139,77 @@ namespace Disk {
 			return "";
 		}
 
-		//?* Collect total ZFS pool io stats (btop 2800–2876)
-		bool zfs_collect_pool_total_stats(struct disk_info& disk) {
-			ifstream diskread;
+		struct IoCounters {
+			uint64_t read = 0, write = 0, ticks = 0;
+		};
 
-			int64_t bytes_read;
-			int64_t bytes_write;
-			int64_t io_ticks;
-			int64_t bytes_read_total{};
-			int64_t bytes_write_total{};
-			int64_t io_ticks_total{};
-			int64_t objects_read{};
-
-			// looking through all files that start with 'objset'
-			for (const auto& file : fs::directory_iterator(disk.stat)) {
-				if ((file.path().filename()).string().starts_with("objset")) {
-					diskread.open(file.path());
-					if (diskread.good()) {
-						try {
-							// skip first three lines
-							for (int i = 0; i < 3; i++) diskread.ignore(numeric_limits<streamsize>::max(), '\n');
-							// skip characters until '4' is reached, indicating data type 4, next value will be out target
-							diskread.ignore(numeric_limits<streamsize>::max(), '4');
-							diskread >> io_ticks;
-							io_ticks_total += io_ticks;
-
-							// skip characters until '4' is reached, indicating data type 4, next value will be out target
-							diskread.ignore(numeric_limits<streamsize>::max(), '4');
-							diskread >> bytes_write;
-							bytes_write_total += bytes_write;
-
-							// skip characters until '4' is reached, indicating data type 4, next value will be out target
-							diskread.ignore(numeric_limits<streamsize>::max(), '4');
-							diskread >> io_ticks;
-							io_ticks_total += io_ticks;
-
-							// skip characters until '4' is reached, indicating data type 4, next value will be out target
-							diskread.ignore(numeric_limits<streamsize>::max(), '4');
-							diskread >> bytes_read;
-							bytes_read_total += bytes_read;
-						} catch (const std::exception& e) {
-							continue;
-						}
-
-						// increment read objects counter if no errors were encountered
-						objects_read++;
-					} else {
-						qCDebug(vostopCollect) << "Could not read file:" << sstr(QString::fromStdString(file.path().string()));
-					}
-					diskread.close();
-				}
+		bool readIoCounters(const fs::path& path, bool zfs, IoCounters& counters) {
+			ifstream input(path);
+			if (zfs) {
+				for (int i = 0; i < 3; ++i) input.ignore(SSmax, '\n');
+				uint64_t writeTicks = 0, readTicks = 0;
+				input.ignore(SSmax, '4'); input >> writeTicks;
+				input.ignore(SSmax, '4'); input >> counters.write;
+				input.ignore(SSmax, '4'); input >> readTicks;
+				input.ignore(SSmax, '4'); input >> counters.read;
+				counters.ticks = writeTicks + readTicks;
+			} else {
+				uint64_t ignored = 0;
+				input >> ignored >> ignored >> counters.read >> ignored
+					>> ignored >> ignored >> counters.write >> ignored
+					>> ignored >> counters.ticks;
 			}
-
-			// if for some reason no objects were read
-			if (objects_read == 0) return false;
-
-			if (disk.io_write.empty())
-				disk.io_write.push_back(0);
-			else
-				disk.io_write.push_back(max((int64_t)0, (bytes_write_total - disk.old_io.at(1))));
-			disk.old_io.at(1) = bytes_write_total;
-			while (cmp_greater(disk.io_write.size(), VostopHistoryDepth)) disk.io_write.pop_front();
-
-			if (disk.io_read.empty())
-				disk.io_read.push_back(0);
-			else
-				disk.io_read.push_back(max((int64_t)0, (bytes_read_total - disk.old_io.at(0))));
-			disk.old_io.at(0) = bytes_read_total;
-			while (cmp_greater(disk.io_read.size(), VostopHistoryDepth)) disk.io_read.pop_front();
-
-			if (disk.io_activity.empty())
-				disk.io_activity.push_back(0);
-			else
-				disk.io_activity.push_back(max((int64_t)0, (io_ticks_total - disk.old_io.at(2))));
-			disk.old_io.at(2) = io_ticks_total;
-			while (cmp_greater(disk.io_activity.size(), VostopHistoryDepth)) disk.io_activity.pop_front();
-
-			return true;
+			return !input.fail();
 		}
+
+		bool readPoolCounters(const fs::path& path, IoCounters& total) {
+			bool found = false;
+			for (const auto& file : fs::directory_iterator(path)) {
+				if (!file.path().filename().string().starts_with("objset")) continue;
+				IoCounters counters;
+				// A partial pool total must not become the next raw baseline.
+				if (!readIoCounters(file.path(), true, counters)) return false;
+				total.read += counters.read;
+				total.write += counters.write;
+				total.ticks += counters.ticks;
+				found = true;
+			}
+			return found;
+		}
+
+		void appendDiskHistory(std::deque<long long>& history, long long sample) {
+			history.push_back(sample);
+			while (history.size() > VostopHistoryDepth) history.pop_front();
+		}
+	}
+
+	bool collectDiskIo(disk_info& disk, bool zfsPool, double monotonicSeconds) {
+		IoCounters counters;
+		bool valid = false;
+		const bool zfs = disk.fstype == "zfs";
+		const bool pool = zfs && zfsPool;
+		try {
+			valid = pool ? readPoolCounters(disk.stat, counters) : readIoCounters(disk.stat, zfs, counters);
+		} catch (const fs::filesystem_error&) {}
+		if (disk.sampled_stat != disk.stat || disk.sampled_pool != pool || !valid) {
+			disk.read_sample = {};
+			disk.write_sample = {};
+		}
+		disk.sampled_stat = disk.stat;
+		disk.sampled_pool = pool;
+		const double elapsed = monotonicSeconds - disk.read_sample.seconds;
+		const bool hadSample = disk.read_sample.valid;
+		appendDiskHistory(disk.io_read, valid ? counterRate(disk.read_sample, counters.read, monotonicSeconds, zfs ? 1 : 512) : 0);
+		appendDiskHistory(disk.io_write, valid ? counterRate(disk.write_sample, counters.write, monotonicSeconds, zfs ? 1 : 512) : 0);
+		long long activity = 0;
+		if (valid && hadSample && elapsed > 0 && counters.ticks >= disk.old_activity) {
+			const auto delta = counters.ticks - disk.old_activity;
+			// Preserve ZFS's existing activity units; ordinary devices report busy percent.
+			activity = zfs ? static_cast<long long>(delta) : static_cast<long long>(clamp(round(delta / elapsed / 10), 0.0, 100.0));
+		}
+		appendDiskHistory(disk.io_activity, activity);
+		disk.old_activity = valid ? counters.ticks : 0;
+		return valid;
 	}
 
 	void collect(uint64_t swap_total, uint64_t swap_used, uint64_t swap_free,
@@ -434,91 +426,11 @@ namespace Disk {
 				if (not is_in(name, "/", "swap")) disks_order.push_back(name);
 
 			//? Get disks IO
-			double uptime = system_uptime();
-			int64_t sectors_read, sectors_write, io_ticks, io_ticks_temp;
 			disk_ios = 0;
 			for (auto& [ignored, disk] : disks) {
-				if (disk.stat.empty() or access(disk.stat.c_str(), R_OK) != 0) continue;
-				if (disk.fstype == "zfs" && zfs_hide_datasets && zfs_collect_pool_total_stats(disk)) {
-					disk_ios++;
-					continue;
-				}
-				diskread.open(disk.stat);
-				if (diskread.good()) {
-					disk_ios++;
-					//? ZFS Pool Support
-					if (disk.fstype == "zfs") {
-						// skip first three lines
-						for (int i = 0; i < 3; i++) diskread.ignore(numeric_limits<streamsize>::max(), '\n');
-						// skip characters until '4' is reached, indicating data type 4, next value will be out target
-						diskread.ignore(numeric_limits<streamsize>::max(), '4');
-						diskread >> io_ticks;
-
-						// skip characters until '4' is reached, indicating data type 4, next value will be out target
-						diskread.ignore(numeric_limits<streamsize>::max(), '4');
-						diskread >> sectors_write; // nbytes written
-						if (disk.io_write.empty())
-							disk.io_write.push_back(0);
-						else
-							disk.io_write.push_back(max((int64_t)0, (sectors_write - disk.old_io.at(1))));
-						disk.old_io.at(1) = sectors_write;
-						while (cmp_greater(disk.io_write.size(), VostopHistoryDepth)) disk.io_write.pop_front();
-
-						// skip characters until '4' is reached, indicating data type 4, next value will be out target
-						diskread.ignore(numeric_limits<streamsize>::max(), '4');
-						diskread >> io_ticks_temp;
-						io_ticks += io_ticks_temp;
-
-						// skip characters until '4' is reached, indicating data type 4, next value will be out target
-						diskread.ignore(numeric_limits<streamsize>::max(), '4');
-						diskread >> sectors_read; // nbytes read
-						if (disk.io_read.empty())
-							disk.io_read.push_back(0);
-						else
-							disk.io_read.push_back(max((int64_t)0, (sectors_read - disk.old_io.at(0))));
-						disk.old_io.at(0) = sectors_read;
-						while (cmp_greater(disk.io_read.size(), VostopHistoryDepth)) disk.io_read.pop_front();
-
-						if (disk.io_activity.empty())
-							disk.io_activity.push_back(0);
-						else
-							disk.io_activity.push_back(max((int64_t)0, (io_ticks - disk.old_io.at(2))));
-						disk.old_io.at(2) = io_ticks;
-						while (cmp_greater(disk.io_activity.size(), VostopHistoryDepth)) disk.io_activity.pop_front();
-					} else {
-						for (int i = 0; i < 2; i++) { diskread >> std::ws; diskread.ignore(SSmax, ' '); }
-						diskread >> sectors_read;
-						if (disk.io_read.empty())
-							disk.io_read.push_back(0);
-						else
-							disk.io_read.push_back(max((int64_t)0, (sectors_read - disk.old_io.at(0)) * 512));
-						disk.old_io.at(0) = sectors_read;
-						while (cmp_greater(disk.io_read.size(), VostopHistoryDepth)) disk.io_read.pop_front();
-
-						for (int i = 0; i < 3; i++) { diskread >> std::ws; diskread.ignore(SSmax, ' '); }
-						diskread >> sectors_write;
-						if (disk.io_write.empty())
-							disk.io_write.push_back(0);
-						else
-							disk.io_write.push_back(max((int64_t)0, (sectors_write - disk.old_io.at(1)) * 512));
-						disk.old_io.at(1) = sectors_write;
-						while (cmp_greater(disk.io_write.size(), VostopHistoryDepth)) disk.io_write.pop_front();
-
-						for (int i = 0; i < 2; i++) { diskread >> std::ws; diskread.ignore(SSmax, ' '); }
-						diskread >> io_ticks;
-						if (uptime == old_uptime || disk.io_activity.empty())
-							disk.io_activity.push_back(0);
-						else
-							disk.io_activity.push_back(clamp((long)round((double)(io_ticks - disk.old_io.at(2)) / (uptime - old_uptime) / 10), 0l, 100l));
-						disk.old_io.at(2) = io_ticks;
-						while (cmp_greater(disk.io_activity.size(), VostopHistoryDepth)) disk.io_activity.pop_front();
-					}
-				} else {
-					qCDebug(vostopCollect) << "Error in Mem::collect() : when opening" << sstr(QString::fromStdString(disk.stat.string()));
-				}
-				diskread.close();
+				const double now = chrono::duration<double>(chrono::steady_clock::now().time_since_epoch()).count();
+				if (collectDiskIo(disk, zfs_hide_datasets, now)) ++disk_ios;
 			}
-			old_uptime = uptime;
 		}
 		catch (const std::exception& e) {
 			qCWarning(vostopCollect) << "Error in Mem::collect() :" << e.what();

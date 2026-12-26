@@ -12,10 +12,15 @@ namespace GpuProcs {
 
 //* Per-pid result of the fdinfo/NVML walk
 struct ProcGpu {
-	double busyPct = 0.0;      //? max across engines of Δ(engine ns)/Δwall
-	quint64 memBytes = 0;      //? sum of drm-resident-* values (0 for NVML-compute-only)
+	double busyPct = -1.0;     //? max known busy%; -1 when utilization is unavailable
+	quint64 memBytes = 0;      //? sum of known resident bytes across devices
 	bool valid = false;
+	unsigned long long nvmlTimestamp = 0; //? timestamp of the selected NVML utilization sample
+	quint64 startTicks = 0;    //? valid results belong to this incarnation, including tick zero
 };
+
+// Unknown utilization stays unknown; a row may only consume its own incarnation.
+double matchingBusy(const ProcGpu& sample, quint64 startTicks, char state);
 
 //* Device-level aggregate from fdinfo clients (Intel approximate device card:
 //* misses other users' clients — the consumer must label it approximate)

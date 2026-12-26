@@ -12,6 +12,7 @@
 
 #include <QThread>
 #include <QTimer>
+#include <QCoreApplication>
 
 #include <mutex>
 
@@ -60,6 +61,7 @@ Engine& engine() {
 } // namespace
 
 void TopEngine::ensureStarted() {
+	if (!QCoreApplication::instance()) return;
 	static std::once_flag once;
 	std::call_once(once, [] {
 		qRegisterMetaType<CpuSnapshot>("CpuSnapshot");
@@ -73,6 +75,28 @@ void TopEngine::ensureStarted() {
 		qRegisterMetaType<SensorsSnapshot>("SensorsSnapshot");
 		//? Deferred: the triggering singleton's ctor is still on the stack;
 		//? touching its instance() now would be recursive static init (UB).
-		QTimer::singleShot(0, [] { (void)engine(); });
+		QTimer::singleShot(0, QCoreApplication::instance(), [] { (void)engine(); });
 	});
+}
+
+void TopEngine::selectProcess(Proc::Identity identity, quint64 generation) {
+	ensureStarted();
+	if (!QCoreApplication::instance()) return;
+	QMetaObject::invokeMethod(QCoreApplication::instance(), [identity, generation] {
+		auto* worker = engine().worker;
+		QMetaObject::invokeMethod(worker, [worker, identity, generation] {
+			worker->selectProcess(identity, generation);
+		}, Qt::QueuedConnection);
+	}, Qt::QueuedConnection);
+}
+
+void TopEngine::requestOpenFiles(Proc::Identity identity, quint64 generation) {
+	ensureStarted();
+	if (!QCoreApplication::instance()) return;
+	QMetaObject::invokeMethod(QCoreApplication::instance(), [identity, generation] {
+		auto* worker = engine().worker;
+		QMetaObject::invokeMethod(worker, [worker, identity, generation] {
+			worker->gatherOpenFiles(identity, generation);
+		}, Qt::QueuedConnection);
+	}, Qt::QueuedConnection);
 }

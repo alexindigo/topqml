@@ -30,6 +30,7 @@
 #include <vector>
 
 #include <ifaddrs.h>
+#include "DiskRates.h"
 
 namespace Disk {
 
@@ -44,9 +45,12 @@ namespace Disk {
 		int used_percent{};
 		int free_percent{};
 
-		std::array<int64_t, 3> old_io = {0, 0, 0};
-		std::deque<long long> io_read = {};
-		std::deque<long long> io_write = {};
+		uint64_t old_activity = 0;
+		CounterSample read_sample, write_sample;
+		std::filesystem::path sampled_stat;
+		bool sampled_pool = false;
+		std::deque<long long> io_read = {};  // bytes/second, oldest to newest
+		std::deque<long long> io_write = {}; // bytes/second, oldest to newest
 		std::deque<long long> io_activity = {};
 	};
 
@@ -54,13 +58,15 @@ namespace Disk {
 	extern std::vector<std::string> disks_order;
 	extern int disk_ios;
 
+	// Read a complete sample and publish bytes/second. Failed reads invalidate
+	// only this device's baseline; the next successful sample starts at zero.
+	bool collectDiskIo(disk_info& disk, bool zfsPool, double monotonicSeconds);
+
 	//* Disk section of Mem::collect, attached at the phase-2 PHASE-4-SEAM.
 	//* Needs the mem side's swap numbers for the swap pseudo-disk.
 	void collect(uint64_t swap_total, uint64_t swap_used, uint64_t swap_free,
 				 double swap_used_pct, double swap_free_pct, bool has_swap);
 
-	//* Old-uptime anchor for io_activity % (btop Mem::old_uptime)
-	extern double old_uptime;
 }
 
 namespace Net {

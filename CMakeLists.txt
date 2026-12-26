@@ -26,15 +26,22 @@ set(TOPQML_SOURCES
     src/collect/psi.cpp
     src/collect/proc.h
     src/collect/proc.cpp
+    src/collect/ProcStat.h
+    src/collect/ProcStat.cpp
     src/collect/disk_net.h
     src/collect/disk_net.cpp
+    src/collect/DiskRates.h
+    src/collect/SampleHistory.h
     src/collect/gpu_sensors.h
     src/collect/gpu_sensors.cpp
     src/collect/gpu_procs.h
     src/collect/gpu_procs.cpp
+    src/collect/NvmlProcessApi.h
+    src/collect/NvmlProcessApi.cpp
     src/backend/snapshots.h
     src/backend/TopConfig.h
     src/backend/TopConfig.cpp
+    src/backend/ConfigValues.h
     src/backend/TopEngine.h
     src/backend/TopEngine.cpp
     src/backend/CollectorWorker.h
@@ -47,6 +54,9 @@ set(TOPQML_SOURCES
     src/backend/GpuSensorsMonitors.cpp
     src/backend/ProcessModel.h
     src/backend/ProcessModel.cpp
+    src/backend/ProcessActions.h
+    src/backend/ProcessActions.cpp
+    src/backend/LinuxProcessSyscalls.cpp
     src/backend/ProcFilterProxyModel.h
     src/backend/ProcFilterProxyModel.cpp
 )
@@ -116,6 +126,7 @@ install(FILES
 
 include(CTest)
 if(BUILD_TESTING)
+    add_subdirectory(tests)
     find_program(QML_RUNNER NAMES qml6 qml HINTS /usr/lib/qt6/bin)
     if(QML_RUNNER)
         add_test(NAME smoke COMMAND ${QML_RUNNER} ${CMAKE_CURRENT_SOURCE_DIR}/test/smoke.qml)

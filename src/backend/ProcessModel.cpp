@@ -4,21 +4,25 @@
  */
 #include "ProcessModel.h"
 
-#include "CollectorWorker.h"
 #include "TopEngine.h"
 #include "../collect/proc.h"
 
-#include <QLoggingCategory>
 #include <QQmlEngine>
 #include <algorithm>
-#include <signal.h>
-#include <cerrno>
-#include <cstring>
+#include <limits>
 
-Q_LOGGING_CATEGORY(vostopModel, "vostop.model")
+namespace {
+Proc::Identity rowIdentity(const ProcSnapshot::Row& row) {
+	if (row.pid == 0 || row.pid > quint64(std::numeric_limits<pid_t>::max())) return {};
+	return {static_cast<pid_t>(row.pid), row.startTicks};
+}
+}
 
 ProcessModel::ProcessModel(QObject* parent)
-	: QAbstractTableModel(parent) { TopEngine::ensureStarted(); }
+	: QAbstractTableModel(parent), m_actions(this) {
+	connect(&m_actions, &ProcessActions::resultChanged, this, &ProcessModel::lastActionResultChanged);
+	TopEngine::ensureStarted();
+}
 
 ProcessModel& ProcessModel::instance() {
 	static ProcessModel inst;
@@ -51,6 +55,7 @@ QVariant ProcessModel::data(const QModelIndex& index, int role) const {
 	if (role != Qt::DisplayRole) {
 		switch (role) {
 		case PidRole: return static_cast<qulonglong>(r.pid);
+		case IdentityRole: return QString::fromStdString(Proc::identityToken(rowIdentity(r)));
 		case NameRole: return r.name;
 		case CmdRole: return r.cmd;
 		case CpuPctRole: return r.cpuPct;
@@ -63,6 +68,7 @@ QVariant ProcessModel::data(const QModelIndex& index, int role) const {
 		case IoWriteRateRole: return r.ioWriteRate;
 		case IoKnownRole: return r.ioKnown;
 		case CategoryRole: return r.category;
+		case GpuPctRole: return r.gpuPct;
 		}
 		return {};
 	}
@@ -101,6 +107,7 @@ QHash<int, QByteArray> ProcessModel::roleNames() const {
 	return {
 		{Qt::DisplayRole, "display"},
 		{PidRole, "pid"},
+		{IdentityRole, "identity"},
 		{NameRole, "name"},
 		{CmdRole, "cmd"},
 		{CpuPctRole, "cpuPct"},
@@ -113,21 +120,73 @@ QHash<int, QByteArray> ProcessModel::roleNames() const {
 		{IoWriteRateRole, "ioWriteRate"},
 		{IoKnownRole, "ioKnown"},
 		{CategoryRole, "category"},
+		{GpuPctRole, "gpuPct"},
 	};
 }
 
 void ProcessModel::setSelectedPid(quint64 pid) {
-	if (m_selectedPid == pid)
-		return;
-	m_selectedPid = pid;
-	//? Drive the stolen _collect_details target (atomic — worker thread reads it)
-	Proc::detailed_pid = static_cast<size_t>(pid);
-	emit selectedPidChanged();
-	if (pid != 0)
-		requestOpenFiles(pid);
+	const int row = m_rowByPid.value(pid, -1);
+	const auto identity = row >= 0 ? rowIdentity(m_rows.at(row)) : Proc::Identity{};
+	changeSelection(liveRow(identity) ? identity : Proc::Identity{});
+}
+
+const ProcSnapshot::Row* ProcessModel::liveRow(Proc::Identity identity) const {
+	if (identity.pid <= 0) return nullptr;
+	const int row = m_rowByPid.value(identity.pid, -1);
+	if (row < 0) return nullptr;
+	const auto& value = m_rows.at(row);
+	return rowIdentity(value) == identity && Proc::isLiveState(value.state) ? &value : nullptr;
+}
+
+bool ProcessModel::selectIdentity(const QString& token) {
+	if (token.isEmpty()) { changeSelection({}); return true; }
+	const auto identity = Proc::parseIdentity(token.toStdString());
+	if (!identity || !liveRow(*identity)) return false;
+	changeSelection(*identity);
+	return true;
+}
+
+void ProcessModel::changeSelection(Proc::Identity identity) {
+	if (identity == m_selectedIdentity) return;
+	const auto oldPid = selectedPid();
+	m_selectedIdentity = identity;
+	++m_selectionGeneration;
+	++m_openFilesGeneration;
+	m_detail = {};
+	m_openFiles = {};
+	TopEngine::selectProcess(identity, m_selectionGeneration);
+	if (oldPid != selectedPid()) emit selectedPidChanged();
+	emit selectedIdentityChanged();
+	emit detailChanged();
+	emit openFilesChanged();
+	if (identity.pid > 0) requestOpenFiles(identity.pid);
+}
+
+QVariantMap ProcessModel::captureSelectedTarget() const {
+	const auto* row = liveRow(m_selectedIdentity);
+	if (!row) return {};
+	return {{"identity", selectedIdentity()}, {"pid", QVariant::fromValue(row->pid)}, {"name", row->name}};
+}
+
+bool ProcessModel::detailValid() const {
+	return m_detail.valid && liveRow(m_selectedIdentity)
+		&& m_detail.pid == selectedPid() && m_detail.startTicks == m_selectedIdentity.startTicks
+		&& m_detail.generation == m_selectionGeneration && Proc::isLiveState(m_detail.state);
+}
+
+bool ProcessModel::openFilesValid() const {
+	return m_openFiles.valid && liveRow(m_selectedIdentity)
+		&& m_openFiles.pid == selectedPid() && m_openFiles.startTicks == m_selectedIdentity.startTicks
+		&& m_openFiles.generation == m_openFilesGeneration;
 }
 
 void ProcessModel::update(const ProcSnapshot& snapshot) {
+	if (!snapshot.valid) return;
+	// Invalidate before publishing row mutations so observers cannot capture a reused target.
+	const bool selectedSurvives = std::any_of(snapshot.rows.cbegin(), snapshot.rows.cend(), [this](const auto& row) {
+		return rowIdentity(row) == m_selectedIdentity && Proc::isLiveState(row.state);
+	});
+	if (!selectedSurvives) changeSelection({});
 	//? pid-keyed diff: insert/remove only the difference, dataChanged for changed roles
 	QHash<quint64, int> newRowByPid;
 	newRowByPid.reserve(snapshot.rows.size());
@@ -161,7 +220,7 @@ void ProcessModel::update(const ProcSnapshot& snapshot) {
 			endInsertRows();
 		} else {
 			const auto& current = m_rows.at(oldRow);
-			if (current.name != incoming.name or current.cmd != incoming.cmd
+			if (current.startTicks != incoming.startTicks or current.name != incoming.name or current.cmd != incoming.cmd
 				or current.user != incoming.user or current.memBytes != incoming.memBytes
 				or qFuzzyCompare(current.cpuPct, incoming.cpuPct) == false
 				or current.threads != incoming.threads or current.state != incoming.state
@@ -208,30 +267,64 @@ void ProcessModel::update(const ProcSnapshot& snapshot) {
 }
 
 void ProcessModel::detailUpdated(const ProcDetailSnapshot& detail) {
+	if (!liveRow(m_selectedIdentity) || detail.pid != selectedPid()
+		|| detail.startTicks != m_selectedIdentity.startTicks || detail.generation != m_selectionGeneration) return;
 	m_detail = detail;
 	emit detailChanged();
 }
 
 void ProcessModel::openFilesUpdated(const OpenFilesSnapshot& openFiles) {
-	if (openFiles.pid != m_selectedPid)
+	if (!liveRow(m_selectedIdentity) || openFiles.pid != selectedPid()
+		|| openFiles.startTicks != m_selectedIdentity.startTicks || openFiles.generation != m_openFilesGeneration)
 		return;
 	m_openFiles = openFiles;
 	emit openFilesChanged();
 }
 
+ProcessActions::Target ProcessModel::actionTarget(const QString& token, const QString& capturedName) const {
+	const auto identity = Proc::parseIdentity(token.toStdString());
+	const int index = identity ? m_rowByPid.value(identity->pid, -1) : -1;
+	const auto* row = index >= 0 && rowIdentity(m_rows.at(index)) == *identity ? &m_rows.at(index) : nullptr;
+	return {token, identity ? quint64(identity->pid) : 0,
+		!capturedName.isEmpty() ? capturedName : (row ? row->name : QString{}),
+		row && Proc::isLiveState(row->state)};
+}
+
+ProcessActions::Target ProcessModel::actionTargetForPid(quint64 pid) const {
+	const int row = m_rowByPid.value(pid, -1);
+	if (row < 0) return {{}, pid, QString::number(pid), false};
+	return actionTarget(QString::fromStdString(Proc::identityToken(rowIdentity(m_rows.at(row)))));
+}
+
+bool ProcessModel::endProcess(const QString& identity, const QString& capturedName) {
+	return m_actions.beginEnd(actionTarget(identity, capturedName));
+}
+
+bool ProcessModel::reniceIdentity(const QString& identity, int priority) {
+	return m_actions.renice(actionTarget(identity), priority);
+}
+
 bool ProcessModel::killProcess(quint64 pid, int signal) {
-	//? Own-user processes only (plan.md §9 Q1): EPERM surfaces as false → UI keeps scope honest
-	const int rc = ::kill(static_cast<pid_t>(pid), signal);
-	if (rc != 0)
-		qCWarning(vostopModel) << "kill(" << pid << "," << signal << ") failed:" << strerror(errno);
-	return rc == 0;
+	return m_actions.sendSignal(actionTargetForPid(pid), signal);
 }
 
 bool ProcessModel::renice(quint64 pid, int priority) {
-	return Proc::set_priority(static_cast<pid_t>(pid), priority);
+	return m_actions.renice(actionTargetForPid(pid), priority);
 }
 
 void ProcessModel::requestOpenFiles(quint64 pid) {
-	QMetaObject::invokeMethod(CollectorWorker::instance(), "gatherOpenFiles",
-		Qt::QueuedConnection, Q_ARG(quint64, pid));
+	const int row = m_rowByPid.value(pid, -1);
+	if (row < 0) return;
+	const auto identity = rowIdentity(m_rows.at(row));
+	if (!liveRow(identity)) return;
+	if (identity != m_selectedIdentity) {
+		// Compatibility calls may read another represented row, but never replace selected files.
+		TopEngine::requestOpenFiles(identity, 0);
+		return;
+	}
+	if (m_openFiles.valid || !m_openFiles.files.isEmpty() || !m_openFiles.error.isEmpty()) {
+		m_openFiles = {};
+		emit openFilesChanged();
+	}
+	TopEngine::requestOpenFiles(identity, ++m_openFilesGeneration);
 }

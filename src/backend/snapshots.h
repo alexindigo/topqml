@@ -52,6 +52,7 @@ Q_DECLARE_METATYPE(MemSnapshot)
 
 struct ProcDetailSnapshot {
 	quint64 pid = 0;
+	quint64 startTicks = 0, generation = 0;
 	QString name, user, status, elapsed, parent;
 	quint64 memBytes = 0;
 	double cpuPct = 0.0;
@@ -65,6 +66,7 @@ struct ProcDetailSnapshot {
 struct ProcSnapshot {
 	struct Row {
 		quint64 pid = 0;
+		quint64 startTicks = 0;
 		QString name, cmd, user;
 		quint64 memBytes = 0;
 		double cpuPct = 0.0;
@@ -79,6 +81,8 @@ struct ProcSnapshot {
 		double gpuPct = -1.0; //? phase 5: per-process GPU (−1 → "—")
 	};
 	QList<Row> rows;
+	bool valid = true; // Successful empty scans clear rows; failures retain the last scan.
+	QString error;
 	int numpids = 0;      //? stolen accounting: total − filtered
 	int totalProcs = 0;   //? all scanned processes
 	quint64 threadsTotal = 0;
@@ -86,6 +90,9 @@ struct ProcSnapshot {
 
 struct OpenFilesSnapshot {
 	quint64 pid = 0;
+	quint64 startTicks = 0, generation = 0;
+	bool valid = false;
+	QString error;
 	QStringList files;
 };
 

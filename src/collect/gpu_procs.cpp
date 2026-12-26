@@ -5,6 +5,8 @@
  * vendor-neutral across i915/xe/amdgpu/msm; NVML per-pid fallback for NVIDIA.
  */
 #include "gpu_procs.h"
+#include "NvmlProcessApi.h"
+#include "ProcStat.h"
 
 #include "cpu_mem.h"
 #include "gpu_sensors.h"
@@ -41,6 +43,7 @@ namespace {
 	};
 
 	struct PidState {
+		quint64 startTicks = 0;
 		bool hasDrm = false;                      //? cached: pid holds DRM fds (full re-scan only for new pids)
 		QString driver;
 		QString pdev;
@@ -74,56 +77,88 @@ namespace {
 	}
 
 	std::unordered_map<quint64, PidState> pid_cache;
-	std::chrono::steady_clock::time_point last_scan{};
-	std::chrono::steady_clock::time_point last_rate{};
-	double wall_now = 0.0;
-	double wall_prev = 0.0;
 	QHash<QString, DeviceApprox> device_approx;
 	QStringList drivers_seen;
 
 	double monoSec() {
 		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
+
+	NvmlProcessApi::Identities liveIdentities() {
+		NvmlProcessApi::Identities identities;
+		std::error_code ec;
+		for (const auto& entry : fs::directory_iterator(Shared::procPath, ec)) {
+			const auto pid = Proc::parsePid(entry.path().filename().string());
+			if (!pid) continue;
+			const auto stat = Proc::readStat(*pid);
+			if (stat && Proc::isLiveState(stat->state))
+				identities.insert(*pid, stat->identity.startTicks);
+		}
+		return identities;
+	}
+
+	void pruneCache(const NvmlProcessApi::Identities& identities) {
+		for (auto it = pid_cache.begin(); it != pid_cache.end();) {
+			const auto current = identities.constFind(it->first);
+			if (current == identities.cend() || current.value() != it->second.startTicks)
+				it = pid_cache.erase(it);
+			else
+				++it;
+		}
+	}
+
+	void rebuildDeviceApprox() {
+		device_approx.clear();
+		drivers_seen.clear();
+		for (const auto& [pid, st] : pid_cache) {
+			if (!st.hasDrm) continue;
+			if (!st.driver.isEmpty() && !drivers_seen.contains(st.driver))
+				drivers_seen.append(st.driver);
+			if (st.pdev.isEmpty()) continue;
+			auto& dev = device_approx[st.pdev];
+			dev.pdev = st.pdev;
+			dev.busyPct = std::min(100.0, dev.busyPct + st.lastBusy);
+			dev.memBytes += st.lastMem;
+		}
+	}
+}
+
+double matchingBusy(const ProcGpu& sample, quint64 startTicks, char state) {
+	return sample.valid && sample.startTicks == startTicks && Proc::isLiveState(state)
+		? sample.busyPct : -1.0;
 }
 
 QHash<quint64, ProcGpu> collect(bool newTick) {
 	QHash<quint64, ProcGpu> out;
+	const auto before = liveIdentities();
+	pruneCache(before);
 	if (not newTick) {
-		//? Between fdinfo walks reuse the previous rates (slow cadence per plan)
+		// Cached rates are reusable only while the same live incarnation exists.
 		for (const auto& [pid, st] : pid_cache) {
-			if (not st.hasDrm or st.lastBusy <= 0.0) continue;
-			out.insert(pid, ProcGpu{st.lastBusy, st.lastMem, true});
+			if (not st.hasDrm or (st.lastBusy <= 0.0 && st.lastMem == 0)) continue;
+			out.insert(pid, ProcGpu{st.lastBusy, st.lastMem, true, 0, st.startTicks});
 		}
+		rebuildDeviceApprox();
 		return out;
 	}
 
 	const double now = monoSec();
-	wall_prev = wall_now;
-	wall_now = now;
-	const double dt = (wall_prev > 0.0) ? (now - wall_prev) : 0.0;
-
-	device_approx.clear();
-	drivers_seen.clear();
 
 	//? Walk /proc — full client re-scan only for pids not yet known to hold DRM fds
-	std::error_code ec;
-	for (const auto& entry : fs::directory_iterator(Shared::procPath, ec)) {
-		const string pid_str = entry.path().filename();
-		if (pid_str.empty() or not std::isdigit(pid_str[0])) continue;
-		const quint64 pid = std::stoull(pid_str);
+	for (auto identity = before.cbegin(); identity != before.cend(); ++identity) {
+		const quint64 pid = identity.key();
+		const string pid_str = std::to_string(pid);
 
 		auto pit = pid_cache.find(pid);
 		if (pit == pid_cache.end())
 			pit = pid_cache.emplace(pid, PidState{}).first;
+		pit->second.startTicks = identity.value();
 
 		//? Refresh the DRM fd set every walk (perf pass: readlink stays cheap,
 		//? stale fd numbers from closed fds must not linger).
 		const fs::path fdDir = Shared::procPath / pid_str / "fd";
 		if (not drm_fd_numbers(fdDir, pit->second.drmFds)) {
-			if (pit->second.hasDrm) {
-				pit->second.hasDrm = false;
-				pit->second.drmFds.clear();
-			}
+			pid_cache.erase(pit);
 			continue;
 		}
 		pit->second.hasDrm = true;
@@ -168,12 +203,15 @@ QHash<quint64, ProcGpu> collect(bool newTick) {
 
 		if (clients.isEmpty()) {
 			//? DRM fds closed since the pre-check
-			st.hasDrm = false;
+			pid_cache.erase(pit);
 			continue;
 		}
 
-		if (not driver.isEmpty() and not drivers_seen.contains(driver))
-			drivers_seen.append(driver);
+		const auto after = Proc::readStat(pid);
+		if (!after || !Proc::isLiveState(after->state) || after->identity.startTicks != st.startTicks) {
+			pid_cache.erase(pit);
+			continue;
+		}
 
 		//? Aggregate per-pid engines from per-client counters
 		QHash<QString, quint64> newEngines;
@@ -186,40 +224,29 @@ QHash<quint64, ProcGpu> collect(bool newTick) {
 			mem += it.value();
 
 		double busy = 0.0;
+		const double dt = st.wall > 0.0 ? now - st.wall : 0.0;
 		if (dt > 0.0 and not st.lastEngines.isEmpty()) {
 			//? busy% = Δ(engine ns)/Δwall, max across engines (Win TM default)
 			for (auto it = newEngines.constBegin(); it != newEngines.constEnd(); ++it) {
-				const quint64 prev = st.lastEngines.value(it.key(), 0);
+				const auto prev = st.lastEngines.constFind(it.key());
+				if (prev == st.lastEngines.cend()) continue;
 				const double pct = std::min(100.0, std::max(0.0,
-					static_cast<double>(it.value() - prev) / (dt * 1e7))); //? ns/s → % of one engine
+					static_cast<double>(Proc::counterDelta(it.value(), prev.value())) / (dt * 1e7))); //? ns/s -> % of one engine
 				busy = std::max(busy, pct);
 			}
 		}
 		st.lastEngines = newEngines;
+		st.wall = now;
 		st.lastBusy = busy;
 		st.lastMem = mem;
 		st.driver = driver;
 		st.pdev = pdev;
 
 		if (busy > 0.0 or mem > 0)
-			out.insert(pid, ProcGpu{busy, mem, true});
-
-		//? Device-level aggregate for the approximate Intel card
-		if (not pdev.isEmpty()) {
-			auto& dev = device_approx[pdev];
-			dev.pdev = pdev;
-			dev.busyPct = std::min(100.0, dev.busyPct + busy);
-			dev.memBytes += mem;
-		}
+			out.insert(pid, ProcGpu{busy, mem, true, 0, st.startTicks});
 	}
 
-	//? Drop dead pids from the cache
-	for (auto it = pid_cache.begin(); it != pid_cache.end();) {
-		if (not out.contains(it->first) and it->second.lastBusy <= 0.0)
-			it = pid_cache.erase(it);
-		else
-			++it;
-	}
+	rebuildDeviceApprox();
 	return out;
 }
 
@@ -232,43 +259,32 @@ QStringList drmDrivers() {
 }
 
 QHash<quint64, ProcGpu> nvmlPerPid() {
-	//? NVML per-pid fallback (original vostop code): use nvmlDeviceGetProcessUtilization
-	//? / GetComputeRunningProcesses via the already-loaded QLibrary. Resolved lazily.
+	using namespace NvmlProcessApi;
 	QHash<quint64, ProcGpu> out;
-	if (not Gpu::Nvml::device_count) return out;
+	static QHash<Device, DeviceState> states;
+	if (not Gpu::Nvml::device_count) {
+		states.clear();
+		return out;
+	}
 
-	typedef int nvmlReturn_t;
-	struct nvmlProcessUtilizationSample_t { unsigned int pid; unsigned long long timeStamp; unsigned long long smUtil; unsigned long long memUtil; unsigned long long encUtil; unsigned long long decUtil; };
-	struct nvmlProcessInfo_t { unsigned int pid; unsigned long long usedGpuMemory; };
-
-	static auto nvmlGetProcUtil = reinterpret_cast<nvmlReturn_t(*)(void*, nvmlProcessUtilizationSample_t*, unsigned int, unsigned int*)>(
+	const auto getUtilization = reinterpret_cast<GetUtilization>(
 		Gpu::Nvml::nvml_lib.resolve("nvmlDeviceGetProcessUtilization"));
-	static auto nvmlGetComputeProcs = reinterpret_cast<nvmlReturn_t(*)(void*, nvmlProcessInfo_t*, unsigned int*)>(
+	const auto getCompute = reinterpret_cast<GetComputeProcesses>(
 		Gpu::Nvml::nvml_lib.resolve("nvmlDeviceGetComputeRunningProcesses_v3"));
-	if (not nvmlGetProcUtil) return out;
-
-	for (unsigned int i = 0; i < Gpu::Nvml::device_count; ++i) {
-		nvmlProcessUtilizationSample_t samples[128];
-		unsigned int count = 128;
-		if (nvmlGetProcUtil(Gpu::Nvml::devices[i], samples, count, &count) == 0) {
-			for (unsigned int s = 0; s < count; ++s) {
-				ProcGpu g;
-				g.busyPct = static_cast<double>(samples[s].smUtil);
-				g.valid = true;
-				out.insert(samples[s].pid, g);
-			}
-		}
-		if (nvmlGetComputeProcs) {
-			nvmlProcessInfo_t infos[128];
-			unsigned int n = 128;
-			if (nvmlGetComputeProcs(Gpu::Nvml::devices[i], infos, &n) == 0) {
-				for (unsigned int s = 0; s < n; ++s) {
-					auto& g = out[infos[s].pid];
-					g.memBytes = infos[s].usedGpuMemory;
-					g.valid = true;
-				}
-			}
-		}
+	for (const auto device : Gpu::Nvml::devices) {
+		if (!device) continue;
+		auto& state = states[device];
+		const auto before = liveIdentities();
+		const auto utilization = readUtilization(getUtilization, device, state.lastSeenTimestamp);
+		const auto compute = readCompute(getCompute, device);
+		const auto after = liveIdentities();
+		if (!utilization.success())
+			qCDebug(vostopCollect) << "NVML process utilization" << device
+				<< "status" << static_cast<int>(utilization.status) << "error" << utilization.error;
+		if (!compute.success())
+			qCDebug(vostopCollect) << "NVML compute processes" << device
+				<< "status" << static_cast<int>(compute.status) << "error" << compute.error;
+		mergeIdentitySamples(out, before, after, utilization, compute, state);
 	}
 	return out;
 }
