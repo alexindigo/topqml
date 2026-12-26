@@ -1,5 +1,63 @@
 # Changelog
 
+## [0.3.0] - 2026-12-26
+
+### 2026-12-26
+
+#### Fix
+
+A saved Pause now freezes the first successful process list instead of
+starting with no rows. When a process disappears during a read, the caller
+receives an error instead of an exception. End Task gives the process the
+full three seconds to exit before escalating.
+
+- Handle errors after opening a process file and use a precise timer (`8a81990`).
+- Populate the process list before applying a saved pause (`bcde20e`).
+
+#### Build
+
+The collectors require Qt 6.9 for string formatting. Both the build and
+the installed CMake package now check that minimum before compiling.
+
+- Require Qt 6.9 and update the QML API examples (`0f1f1eb`).
+
+### 2026-12-25
+
+#### Breaking
+
+Rebuild C++ consumers against the new headers and update versioned CMake
+lookups to `find_package(topqml 0.3.0 REQUIRED)`. Process snapshots now
+carry Linux start ticks so the model can distinguish processes that reuse
+a PID. The engine owns the collector worker: `CollectorWorker::instance()`
+is gone, and `gatherOpenFiles` takes an identity and selection generation.
+Use `ProcessModel` for selection and file requests.
+
+- Tie selection, details, files and cached readings to process identity (`76cd84f`).
+
+#### Fix
+
+Disk rates now use elapsed time, so changing the polling interval no longer
+scales the reported throughput. Pressure graphs retain samples between
+ticks, and QML receives updates when history or availability changes on its
+own. The process model exposes `gpuPct`, and NVIDIA readings use the NVML
+record layout.
+
+- Read NVIDIA process usage with the NVML ABI (`091b8b2`).
+- Report disk throughput in bytes per second (`50d1609`).
+- Keep pressure history and notify QML of monitor changes (`d7e80cc`).
+- Fall back to 1000 ms for invalid polling intervals (`a6352d6`).
+
+#### Feature
+
+Use `captureSelectedTarget()` before showing a confirmation and pass the
+captured identity to `endProcess()` or `reniceIdentity()`. End Task signals
+the same process through a Linux pidfd even if selection changes. Read
+`lastActionResult` to distinguish a sent signal from confirmed exit. Linux
+still takes a PID for `setpriority`, so a PID can be reused between the
+last identity check and the priority change.
+
+- Add identity-aware process actions and report outcomes (`5c66fdc`).
+
 ## [0.2.0] — 2026-09-25
 
 ### Breaking
